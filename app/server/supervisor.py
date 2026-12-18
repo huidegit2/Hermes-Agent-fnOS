@@ -41,13 +41,24 @@ TMP_DIR = VAR_DIR / "tmp"
 CONFIG_ENV = VAR_DIR / "fnos.env"
 PENDING_PASS_FILE = VAR_DIR / ".pending_password"
 TRIGGER_UPDATE_FILE = VAR_DIR / ".trigger_update"
+DEFAULTS_APPLIED_FILE = VAR_DIR / ".fnos_defaults_applied"
+PORTAL_ACTIVE_FILE = VAR_DIR / ".portal_active"
+RUNTIME_ENV_FILE = VAR_DIR / ".gateway-runtime.env"
 SEED_ARCHIVE_XZ = APP_DIR / "seed" / "hermes-seed.tar.xz"
 SEED_ARCHIVE_GZ = APP_DIR / "seed" / "hermes-seed.tar.gz"
 WEBAPP_DIST_ARCHIVE = APP_DIR / "seed" / "webapp-dist.tar.gz"
 PACKAGED_WEBAPP_DIR = VAR_DIR / "packaged-webapp" / "dist-webapp"
 PACKAGED_WEBAPP_STAMP = VAR_DIR / "packaged-webapp" / ".archive-stamp"
 INSTALL_SCRIPT = APP_DIR / "scripts" / "install.sh"
+WATCHDOG_SCRIPT = APP_DIR / "scripts" / "watchdog.sh"
+LOWMEM_PYTHONPATH = APP_DIR / "runtime" / "lowmem"
 UV_PIN_VERSION = "0.13.5"
+LOWMEM_DEFAULT_DISABLED_PLUGINS = [
+    "google",
+    "hermes-mobile-app-connector",
+    "qqbot",
+    "weixin",
+]
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 
@@ -149,14 +160,21 @@ def build_subprocess_env(settings: dict[str, str]) -> dict[str, str]:
     env["CI"] = "1"
     # Low-RAM NAS optimizations (essential on 4 GB ARM64 RK3566 devices):
     # - MALLOC_ARENA_MAX=2 prevents glibc multi-threaded arena RSS bloat (~100-180 MB savings)
-    # - MALLOC_MMAP/TRIM_THRESHOLD encourage returning freed heap pages to the OS
+    # - MALLOC_MMAP/TRIM_THRESHOLD=64KB returns freed large buffers (e.g. 7 MB models_dev_cache) to OS
+    # - HERMES_FNOS_LOWMEM=1 + PYTHONPATH lowmem/sitecustomize.py runs periodic gc + malloc_trim(0)
     # - Cap uv concurrency & Node heap so updates never exhaust RAM/Swap
     env.setdefault("MALLOC_ARENA_MAX", "2")
-    env.setdefault("MALLOC_MMAP_THRESHOLD_", "131072")
-    env.setdefault("MALLOC_TRIM_THRESHOLD_", "131072")
+    env.setdefault("MALLOC_MMAP_THRESHOLD_", "65536")
+    env.setdefault("MALLOC_TRIM_THRESHOLD_", "65536")
+    env.setdefault("HERMES_FNOS_LOWMEM", "1")
     env.setdefault("UV_CONCURRENT_DOWNLOADS", "2")
     env.setdefault("UV_CONCURRENT_INSTALLS", "2")
     env.setdefault("NODE_OPTIONS", "--max-old-space-size=512")
+    if LOWMEM_PYTHONPATH.is_dir():
+        existing_pp = env.get("PYTHONPATH", "")
+        parts = [p for p in existing_pp.split(":") if p]
+        if str(LOWMEM_PYTHONPATH) not in parts:
+            env["PYTHONPATH"] = f"{LOWMEM_PYTHONPATH}:{existing_pp}" if existing_pp else str(LOWMEM_PYTHONPATH)
 
     # Point Hermes at our prebuilt static Webapp renderer so neither initial boot nor
     # `hermes update` ever launches a 2 GB Vite/Babel build on low-RAM NAS hardware.
@@ -195,8 +213,16 @@ def webapp_dist_ready() -> bool:
     return resolve_active_webapp_dist() is not None
 
 
+_I18N_GUARD_MARKER = 'id="hermes-fnos-i18n-guard"'
+_I18N_GUARD_SCRIPT = """<script id="hermes-fnos-i18n-guard">(function(){try{var K="hermes.fnos.display.language";function defLang(){var n=(navigator.language||"").toLowerCase();if(n.indexOf("zh-tw")===0||n.indexOf("zh-hk")===0||n.indexOf("zh-mo")===0||n.indexOf("zh-hant")===0)return"zh-hant";if(n.indexOf("zh")===0)return"zh";return"zh"}function readLocal(){try{var v=localStorage.getItem(K);return v&&v.trim()?v.trim():""}catch(e){return""}}function writeLocal(v){try{if(typeof v==="string"&&v.trim())localStorage.setItem(K,v.trim())}catch(e){}}var origFetch=window.fetch;if(typeof origFetch!=="function")return;window.fetch=function(input,init){var url="";try{url=typeof input==="string"?input:(input&&typeof input.url==="string"?input.url:String(input||""))}catch(e){}var method=((init&&init.method)||(input&&input.method)||"GET").toUpperCase();var isCfg=url.indexOf("/api/config")!==-1&&(url.indexOf("/api/config/")===-1);if(isCfg&&method==="PUT"&&init&&typeof init.body==="string"){try{var body=JSON.parse(init.body);var lang=body&&body.config&&body.config.display&&body.config.display.language;if(typeof lang==="string"&&lang.trim())writeLocal(lang)}catch(e){}}var p=origFetch.apply(this,arguments);if(isCfg&&method==="GET"&&url.indexOf("include_defaults=false")!==-1){return p.then(function(resp){if(!resp||!resp.ok)return resp;return resp.clone().json().then(function(data){if(!data||typeof data!=="object")return resp;var cur=data.display&&typeof data.display==="object"?data.display.language:"";if(typeof cur==="string"&&cur.trim()){writeLocal(cur);return resp}var chosen=readLocal()||defLang();var nextDisplay=Object.assign({},data.display&&typeof data.display==="object"?data.display:{},{language:chosen});var nextData=Object.assign({},data,{display:nextDisplay});var hdrs=new Headers(resp.headers);hdrs.delete("content-length");hdrs.set("content-type","application/json; charset=utf-8");return new Response(JSON.stringify(nextData),{status:resp.status,statusText:resp.statusText,headers:hdrs})}).catch(function(){return resp})})}return p}}catch(e){}})();</script>"""
+
+
 def patch_webapp_notranslate(dist_dir: Path) -> bool:
-    """Prevent browser auto-translate extensions from mutating React 19 text nodes (insertBefore crash)."""
+    """Patch Webapp index.html for fnOS:
+    1) Prevent browser auto-translate extensions from mutating React 19 text nodes (insertBefore crash).
+    2) Inject lightweight i18n guard so Webapp defaults to Simplified Chinese and persists language
+       switches across browser refreshes even when behind reverse proxies or cold-start races.
+    """
     index_html = dist_dir / "index.html"
     if not index_html.is_file():
         return False
@@ -206,6 +232,15 @@ def patch_webapp_notranslate(dist_dir: Path) -> bool:
         text = re.sub(
             r"(<head[^>]*>)",
             r'\1\n<meta name="google" content="notranslate">',
+            text,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        changed = True
+    if _I18N_GUARD_MARKER not in text:
+        text = re.sub(
+            r"(<head[^>]*>)",
+            lambda m: m.group(1) + "\n" + _I18N_GUARD_SCRIPT,
             text,
             count=1,
             flags=re.IGNORECASE,
@@ -382,10 +417,18 @@ def run_logged_cmd(
 
 
 def patch_webapp_config(env: dict[str, str], settings: dict[str, str], emit) -> None:
-    """Configure webapp.enabled/host/port in HERMES_HOME/config.yaml safely."""
+    """Configure webapp.enabled/host/port and first-boot fnOS defaults (Simplified Chinese + low-RAM) safely.
+
+    Never overwrites user's explicit display.language, plugins.disabled, or curator.enabled choices.
+    """
     port = int(settings["HERMES_PORT"])
+    apply_first_boot_defaults = not DEFAULTS_APPLIED_FILE.is_file()
+    disabled_list_repr = repr(LOWMEM_DEFAULT_DISABLED_PLUGINS)
     py_script = (
-        "from hermes_cli.config import load_config, save_config\n"
+        "from hermes_cli.config import load_config, read_raw_config, save_config\n"
+        "raw = read_raw_config()\n"
+        "if not isinstance(raw, dict):\n"
+        "    raw = {}\n"
         "cfg = load_config()\n"
         "webapp = cfg.get('webapp')\n"
         "if not isinstance(webapp, dict):\n"
@@ -394,8 +437,28 @@ def patch_webapp_config(env: dict[str, str], settings: dict[str, str], emit) -> 
         "webapp['host'] = '0.0.0.0'\n"
         f"webapp['port'] = {port}\n"
         "cfg['webapp'] = webapp\n"
-        "save_config(cfg)\n"
-        "print('webapp config updated:', webapp['host'], webapp['port'])\n"
+        "preserve = set()\n"
+        "raw_display = raw.get('display') if isinstance(raw.get('display'), dict) else {}\n"
+        "if not raw_display.get('language'):\n"
+        "    display = cfg.get('display') if isinstance(cfg.get('display'), dict) else {}\n"
+        "    display['language'] = 'zh'\n"
+        "    cfg['display'] = display\n"
+        "    preserve.add(('display', 'language'))\n"
+        f"if {apply_first_boot_defaults!r}:\n"
+        "    raw_plugins = raw.get('plugins') if isinstance(raw.get('plugins'), dict) else {}\n"
+        "    if 'disabled' not in raw_plugins:\n"
+        "        plugins = cfg.get('plugins') if isinstance(cfg.get('plugins'), dict) else {}\n"
+        f"        plugins['disabled'] = list({disabled_list_repr})\n"
+        "        cfg['plugins'] = plugins\n"
+        "        preserve.add(('plugins', 'disabled'))\n"
+        "    raw_curator = raw.get('curator') if isinstance(raw.get('curator'), dict) else {}\n"
+        "    if 'enabled' not in raw_curator:\n"
+        "        curator = cfg.get('curator') if isinstance(cfg.get('curator'), dict) else {}\n"
+        "        curator['enabled'] = False\n"
+        "        cfg['curator'] = curator\n"
+        "        preserve.add(('curator', 'enabled'))\n"
+        "save_config(cfg, preserve_keys=preserve or None)\n"
+        "print('webapp config updated:', webapp['host'], webapp['port'], 'lang=', (cfg.get('display') or {}).get('language'))\n"
     )
     venv_py: Path | None = None
     install_id = hashlib.sha256(str(INSTALL_DIR.resolve()).encode("utf-8")).hexdigest()[:16]
@@ -418,6 +481,12 @@ def patch_webapp_config(env: dict[str, str], settings: dict[str, str], emit) -> 
     if venv_py is not None:
         rc = run_logged_cmd([str(venv_py), "-c", py_script], env, emit, cwd=INSTALL_DIR)
         if rc == 0:
+            if apply_first_boot_defaults:
+                try:
+                    DEFAULTS_APPLIED_FILE.write_text("1\n", encoding="utf-8")
+                except OSError:
+                    pass
+                emit("已应用首次 NAS 极简默认项：界面简体中文 (zh)、按需禁用 4 个未配置默认插件与后台技能整理（可在 Web 随时开启）")
             return
     cfg_path = HERMES_HOME / "config.yaml"
     HERMES_HOME.mkdir(parents=True, exist_ok=True)
@@ -442,6 +511,12 @@ def patch_webapp_config(env: dict[str, str], settings: dict[str, str], emit) -> 
         f"  port: {port}",
         "",
     ])
+    if "display:" not in text:
+        out.extend([
+            "display:",
+            "  language: zh",
+            "",
+        ])
     cfg_path.write_text("\n".join(out), encoding="utf-8")
     emit(f"已写入 Webapp 监听配置: 0.0.0.0:{port}")
 
@@ -707,12 +782,60 @@ def run_upstream_update(env: dict[str, str], settings: dict[str, str], state: Po
     state.emit("官方 hermes update 原地更新完成！")
 
 
+def find_venv_python() -> Path | None:
+    install_id = hashlib.sha256(str(INSTALL_DIR.resolve()).encode("utf-8")).hexdigest()[:16]
+    facts = HERMES_HOME / "installs" / install_id / "facts.json"
+    if facts.is_file():
+        try:
+            facts_data = json.loads(facts.read_text(encoding="utf-8"))
+            env_dir = facts_data.get("packages", {}).get("venv", {}).get("environment")
+            if env_dir:
+                cand = Path(env_dir) / "bin" / "python"
+                if cand.is_file():
+                    return cand
+        except (OSError, ValueError):
+            pass
+    for cand in (INSTALL_DIR / ".venv" / "bin" / "python", INSTALL_DIR / ".hermes" / "venv" / "bin" / "python"):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def install_lowmem_venv_hook(emit) -> None:
+    """Install a non-invasive .pth hook in the venv site-packages so `python3 -I` still loads
+    periodic gc.collect() + malloc_trim(0) when HERMES_FNOS_LOWMEM=1 without touching git files."""
+    src_mod = LOWMEM_PYTHONPATH / "sitecustomize.py"
+    if not src_mod.is_file():
+        return
+    venv_py = find_venv_python()
+    if venv_py is None:
+        return
+    venv_root = venv_py.parent.parent
+    for sp in venv_root.glob("lib/python*/site-packages"):
+        if not sp.is_dir():
+            continue
+        try:
+            dst_mod = sp / "_hermes_fnos_lowmem.py"
+            dst_pth = sp / "_hermes_fnos_lowmem.pth"
+            src_bytes = src_mod.read_bytes()
+            if not dst_mod.is_file() or dst_mod.read_bytes() != src_bytes:
+                dst_mod.write_bytes(src_bytes)
+            pth_content = "import _hermes_fnos_lowmem\n"
+            if not dst_pth.is_file() or dst_pth.read_text(encoding="utf-8", errors="replace") != pth_content:
+                dst_pth.write_text(pth_content, encoding="utf-8")
+            return
+        except OSError as exc:
+            emit(f"提示：跳过低内存 venv 钩子 ({exc})")
+            return
+
+
 def finalize_configuration(env: dict[str, str], settings: dict[str, str], emit) -> None:
     install_bundled_webapp_dist(emit)
     active_dist = resolve_active_webapp_dist()
     if active_dist is not None:
         env["HERMES_WEBAPP_DIST"] = str(active_dist)
     ensure_workspace_link(emit)
+    install_lowmem_venv_hook(emit)
     patch_webapp_config(env, settings, emit)
     apply_pending_password(env, settings, emit)
     if not has_configured_auth():
@@ -1375,6 +1498,10 @@ def make_portal_handler(state: PortalState):
 def run_portal_task(mode: str, port: int) -> bool:
     """Serve live portal while running seed extraction / online bootstrap / update."""
     state = PortalState(mode)
+    try:
+        PORTAL_ACTIVE_FILE.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    except OSError:
+        pass
     server = ReusableHTTPServer(("0.0.0.0", port), make_portal_handler(state))
     srv_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.4}, daemon=True)
     srv_thread.start()
@@ -1414,15 +1541,18 @@ def run_portal_task(mode: str, port: int) -> bool:
     worker_thread = threading.Thread(target=worker, daemon=True)
     worker_thread.start()
 
-    while not _SHUTDOWN.is_set() and not state.ready_to_handoff.is_set():
-        time.sleep(0.3)
+    try:
+        while not _SHUTDOWN.is_set() and not state.ready_to_handoff.is_set():
+            time.sleep(0.3)
 
-    if state.ready_to_handoff.is_set():
-        time.sleep(1.2)
-    server.shutdown()
-    server.server_close()
-    worker_thread.join(timeout=5)
-    return state.ready_to_handoff.is_set() and not _SHUTDOWN.is_set()
+        if state.ready_to_handoff.is_set():
+            time.sleep(1.2)
+        server.shutdown()
+        server.server_close()
+        worker_thread.join(timeout=5)
+        return state.ready_to_handoff.is_set() and not _SHUTDOWN.is_set()
+    finally:
+        PORTAL_ACTIVE_FILE.unlink(missing_ok=True)
 
 
 def handle_signal(signum: int, _frame) -> None:
@@ -1464,6 +1594,74 @@ def wait_for_update_lock_clear(max_wait_sec: int = 180) -> None:
         time.sleep(1.5)
 
 
+def write_gateway_runtime_env(env: dict[str, str], settings: dict[str, str]) -> None:
+    """Persist resolved subprocess environment for lightweight watchdog.sh (~2 MB RSS)."""
+    export_keys = (
+        "PATH",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "TMPDIR",
+        "HERMES_HOME",
+        "HERMES_RUNTIME_DIR",
+        "HERMES_WEBAPP_DIST",
+        "HERMES_FNOS_LOWMEM",
+        "UV_CACHE_DIR",
+        "UV_PYTHON_INSTALL_DIR",
+        "UV_CONCURRENT_DOWNLOADS",
+        "UV_CONCURRENT_INSTALLS",
+        "PYTHONUTF8",
+        "PYTHONUNBUFFERED",
+        "PYTHONPATH",
+        "CI",
+        "MALLOC_ARENA_MAX",
+        "MALLOC_MMAP_THRESHOLD_",
+        "MALLOC_TRIM_THRESHOLD_",
+        "NODE_OPTIONS",
+        "LD_LIBRARY_PATH",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    )
+    unset_keys = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+    lines = [
+        f"export HERMES_PORT={shlex.quote(settings['HERMES_PORT'])}",
+        f"export HERMES_BIN={shlex.quote(str(hermes_bin()))}",
+    ]
+    for k in export_keys:
+        if k in env and env[k] != "":
+            lines.append(f"export {k}={shlex.quote(env[k])}")
+        elif k in unset_keys:
+            lines.append(f"unset {k}")
+    RUNTIME_ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = RUNTIME_ENV_FILE.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(RUNTIME_ENV_FILE)
+
+
+def exec_lightweight_watchdog() -> bool:
+    """Replace this ~20 MB Python supervisor in-place with ~2 MB bash watchdog (keeps same PID)."""
+    bash_bin = shutil.which("bash") or ("/bin/bash" if os.path.exists("/bin/bash") else "")
+    if not bash_bin or not WATCHDOG_SCRIPT.is_file():
+        return False
+    settings = current_settings()
+    env = build_subprocess_env(settings)
+    finalize_configuration(env, settings, log_line)
+    write_gateway_runtime_env(env, settings)
+    log_line("配置与自检完成，移交至轻量 Shell 守护进程（释放 Python 引导器常驻内存）...")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execv(bash_bin, [bash_bin, str(WATCHDOG_SCRIPT)])
+    return True
+
+
 def run_gateway_forever() -> int:
     backoff = 2
     while not _SHUTDOWN.is_set():
@@ -1480,6 +1678,7 @@ def run_gateway_forever() -> int:
             cwd=str(INSTALL_DIR),
             env=env,
             stdin=subprocess.DEVNULL,
+            start_new_session=True,
         )
         with _CHILD_LOCK:
             global _CHILD_PROC
@@ -1492,11 +1691,17 @@ def run_gateway_forever() -> int:
                     break
                 time.sleep(0.5)
             if _SHUTDOWN.is_set() and proc.poll() is None:
-                proc.terminate()
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    proc.terminate()
                 try:
                     proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
                     proc.wait(timeout=5)
                 return 0
         finally:
@@ -1519,13 +1724,20 @@ def run_gateway_forever() -> int:
             if _SHUTDOWN.is_set():
                 return 0
             time.sleep(0.5)
-        backoff = min(backoff * 2, 15)
+        backoff = min(backoff * 2, 60)
     return 0
 
 
 def main() -> int:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
+
+    if "--sync-only" in sys.argv[1:]:
+        settings = current_settings()
+        env = build_subprocess_env(settings)
+        finalize_configuration(env, settings, log_line)
+        write_gateway_runtime_env(env, settings)
+        return 0
 
     settings = current_settings()
     port = int(settings["HERMES_PORT"])
@@ -1541,6 +1753,8 @@ def main() -> int:
             return 0 if _SHUTDOWN.is_set() else 1
 
     if _SHUTDOWN.is_set():
+        return 0
+    if exec_lightweight_watchdog():
         return 0
     return run_gateway_forever()
 

@@ -8,6 +8,8 @@ VAR_DIR="${TRIM_PKGVAR:-/tmp/hermes-agent-fnos}"
 DATA_SHARE_FIRST="${TRIM_DATA_SHARE_PATHS%%:*}"
 
 PID_FILE="$VAR_DIR/hermes-supervisor.pid"
+CHILD_PID_FILE="$VAR_DIR/gateway-child.pid"
+PORTAL_ACTIVE_FILE="$VAR_DIR/.portal_active"
 LOG_FILE="$VAR_DIR/hermes-fnos.log"
 
 mkdir -p "$VAR_DIR" "$VAR_DIR/home" "$VAR_DIR/userhome" "$VAR_DIR/cache" "$VAR_DIR/tmp" 2>/dev/null || true
@@ -25,11 +27,23 @@ fail_with_reason() {
     exit 1
 }
 
+pid_alive() {
+    local pid="$1"
+    [ -n "$pid" ] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [ -r "/proc/$pid/stat" ]; then
+        local st
+        st=$(sed -E 's/^.*\) ([A-Za-z]).*/\1/' "/proc/$pid/stat" 2>/dev/null || true)
+        [ "$st" = "Z" ] && return 1
+    fi
+    return 0
+}
+
 is_running() {
     if [ -f "$PID_FILE" ]; then
         local pid
         pid=$(cat "$PID_FILE" 2>/dev/null)
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        if pid_alive "$pid"; then
             return 0
         fi
     fi
@@ -101,13 +115,38 @@ stop_app() {
         fi
         rm -f "$PID_FILE" 2>/dev/null || true
     fi
+    if [ -f "$CHILD_PID_FILE" ]; then
+        local cpid
+        cpid=$(cat "$CHILD_PID_FILE" 2>/dev/null)
+        if [ -n "$cpid" ] && kill -0 "$cpid" 2>/dev/null; then
+            kill -TERM -- "-$cpid" 2>/dev/null || kill -TERM "$cpid" 2>/dev/null || true
+            sleep 1
+            kill -KILL -- "-$cpid" 2>/dev/null || kill -KILL "$cpid" 2>/dev/null || true
+        fi
+        rm -f "$CHILD_PID_FILE" 2>/dev/null || true
+    fi
+    rm -f "$PORTAL_ACTIVE_FILE" 2>/dev/null || true
     # Clean up any orphaned gateway or update child scoped to this package's VAR_DIR
     pkill -f "$VAR_DIR/hermes-agent" 2>/dev/null || true
+    pkill -f "$VAR_DIR/home/installs" 2>/dev/null || true
     return 0
 }
 
 status_app() {
     if is_running; then
+        if [ -f "$PORTAL_ACTIVE_FILE" ]; then
+            echo "running (portal)"
+            return 0
+        fi
+        if [ -f "$CHILD_PID_FILE" ]; then
+            local cpid
+            cpid=$(cat "$CHILD_PID_FILE" 2>/dev/null)
+            if pid_alive "$cpid"; then
+                echo "running"
+                return 0
+            fi
+        fi
+        # Watchdog itself is alive (e.g., booting or respawning after in-app update)
         echo "running"
         return 0
     fi

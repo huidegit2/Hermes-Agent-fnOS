@@ -1,5 +1,21 @@
 # 更新日志 (CHANGELOG)
 
+## [1.0.6-fnos.2] - 2026-12-18
+
+### 进程守护与生命周期加固
+- 新增极轻 Bash 守护进程 `app/scripts/watchdog.sh`：`supervisor.py` 在完成引导/配置同步后通过 `os.execv()` 原地移交控制权（PID 不变），彻底释放约 19 MB 常驻 Python 引导器内存（守护自身降至 ~2 MB RSS）。
+- Gateway 子进程改用独立进程组（`setsid`）启动，停止时通过进程组 `kill -TERM -- -PGID` 彻底回收派生子进程；异常退出支持更新锁避让、`--sync-only` 快速复检与 `2s → 60s` 指数退避。
+- `cmd/main status` 增加僵尸进程（`Z`）过滤与子进程状态识别，`cmd/main stop` 补全进程组与残留进程清理。
+
+### 极限内存优化（面向 4 GB ARM64 飞牛 NAS）
+- 新增无侵入低内存运行时钩子 `app/runtime/lowmem/sitecustomize.py`（通过 `PYTHONPATH` 与 `HERMES_FNOS_LOWMEM=1` 激活，不改上游源码、完美兼容 `hermes update`），在启动峰值后（25s）及空闲期定期执行 `gc.collect() + libc.malloc_trim(0)` 归还堆碎片给系统内核。
+- 收紧 glibc `MALLOC_MMAP_THRESHOLD_=65536` 与 `MALLOC_TRIM_THRESHOLD_=65536`（配合 `MALLOC_ARENA_MAX=2`）。
+- 首次初始化自动应用 NAS 精简策略（受 `.fnos_defaults_applied` 保护，绝不覆盖用户后续手动调整）：按需禁用 4 个未配置默认插件（`google`、`hermes-mobile-app-connector`、`qqbot`、`weixin`）与后台技能整理 `curator.enabled: false`，用户可随时在 Web 界面重新开启。
+
+### 默认简体中文 & 刷新持久化修复
+- 后端初始化时在未显式设置 `display.language` 的情况下默认写入 `display.language: zh`（`preserve_keys` 持久化，不覆盖用户手动切换的其他语言）。
+- 向预编译静态前端 `index.html` 注入轻量 `hermes-fnos-i18n-guard` 脚本，将用户在设置页切换的语言与后端 `config.yaml` 及 `localStorage` 双向同步，并在未配置时按浏览器语言自动默认中文，彻底解决默认英文与刷新后变回英文的问题。
+
 ## [1.0.6] - 2026-12-18
 
 ### 新增

@@ -18,10 +18,12 @@
 - **开箱即用官方统一架构（Webapp 工作台 + Gateway 合一）**
   - 直接运行上游非弃用的官方统一入口 `hermes gateway run --replace`（默认端口 `9120`），单进程提供新版 **Hermes Desktop Webapp**、长期记忆、Skills、定时任务、MCP 以及 Telegram / Discord / 飞书 / 钉钉 / 企业微信等消息通道。
   - 安装向导直接设置端口、管理员账号与登录密码（通过官方 `hermes webapp password --password-stdin` 写入 scrypt 哈希，临时明文即用即删），满足上游局域网强制鉴权要求。
-- **专为低内存 ARM64 飞牛深度调优**
+- **专为低内存 ARM64 飞牛深度调优 & 极轻进程守护**
   - Slim 包内置跨平台预编译静态 Webapp 前端，并通过上游原生环境变量 **`HERMES_WEBAPP_DIST`** 接管，**无论首次初始化还是后续 `hermes update`，均彻底跳过 962 包、峰值 2 GB 内存的 NAS 现场 Vite 编译**。
-  - 默认注入 `MALLOC_ARENA_MAX=2`、`MALLOC_MMAP_THRESHOLD_=131072`、`UV_CONCURRENT_INSTALLS=2`、`NODE_OPTIONS=--max-old-space-size=512`，大幅降低 4 GB RK3566 等 ARM64 设备的常驻内存与更新期 Swap 压力。
-  - 自动向静态前端注入 `<meta name="google" content="notranslate">` 与 `translate="no"`，彻底避免浏览器自动翻译破坏 React 19 DOM 导致的 `insertBefore` 崩溃（可直接在应用内切换官方内置简体中文）。
+  - **~2 MB 极轻 Shell 守护进程交接**：初始化/配置同步完成后，`supervisor.py` 通过 `os.execv()` 原地替换为轻量 `watchdog.sh`（PID 不变，直接释放约 19 MB Python 常驻内存），并以独立进程组（`setsid` / `killpg`）托管 Gateway，支持崩溃指数退避（2s→60s）、更新锁避让与干净全量停机。
+  - **多层内存压榨**：注入 `MALLOC_ARENA_MAX=2`、`MALLOC_MMAP_THRESHOLD_=65536`、`MALLOC_TRIM_THRESHOLD_=65536`、`UV_CONCURRENT_INSTALLS=2`、`NODE_OPTIONS=--max-old-space-size=512` 与无侵入 `sitecustomize` 空闲期 `gc.collect() + malloc_trim(0)` 归还钩子；首次安装默认按需禁用未配置的 4 个重量级默认插件（`google` / `hermes-mobile-app-connector` / `qqbot` / `weixin`）与后台技能整理（随时可在 Web 界面一键开启），显著降低 4 GB ARM64 设备常驻内存。
+- **开箱默认简体中文 & 刷新持久化保护**
+  - 首次初始化自动写入 `display.language: zh`（不覆盖用户后续手动修改的语言），并向静态前端 `index.html` 自动注入防浏览器自动翻译保护（修复 React 19 `insertBefore` 崩溃）与轻量 i18n 守卫脚本，彻底解决浏览器 Webapp 默认英文及刷新后语言重置的问题。
 - **与官方一致的引导体验 & 双轨持续更新**
   - 首次初始化/原地更新期间在应用端口展示与官方 `@nous-research/ui` 风格一致（`#170d02` 深琥珀黑 + `#ffac02` 琥珀金 + 点阵纹理）的 **5 步可视化中文进度页**，支持实时日志查看、复制以及失败后直接在网页内填写代理重试。
   - 支持 **上游原地更新**（应用中心配置勾选或网页内触发，带 Gateway 自动守护重拉与损坏启动器自检修复）与 **飞牛 `.fpk` 无损升级**，数据、记忆、会话、Skills 与共享工作区 `hermes/workspace` 永久保留。
@@ -53,7 +55,7 @@
 3. 点击「启动」后，从飞牛桌面打开 **Hermes Agent** 图标：
    - 首次启动会自动展示中文 5 步初始化/离线部署进度页；
    - 完成后自动刷新进入 **Hermes Agent 官方登录页**，输入刚设置的账号密码即可使用；
-   - 登录后可在 **Settings → Language** 中直接切换官方内置 **简体中文**，并在 **Providers** 配置模型 API Key。
+   - 登录后默认即为官方内置 **简体中文**（可随时在 **设置 → 外观 → 语言** 切换其他语言并跨刷新持久化），并在 **模型/Providers** 中配置 API Key 即可开始使用。
 
 ---
 

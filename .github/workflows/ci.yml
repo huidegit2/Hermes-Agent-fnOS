@@ -19,7 +19,7 @@ jobs:
           import sys
           patterns = [
               "build.sh", "scripts/*.sh", "scripts/*.py", "app/server/*.py",
-              "app/scripts/*.sh", "cmd/*", "wizard/*", "manifest", "config/*", "app/ui/config"
+              "app/scripts/*.sh", "app/runtime/lowmem/*.py", "cmd/*", "wizard/*", "manifest", "config/*", "app/ui/config"
           ]
           bad = []
           for pat in patterns:
@@ -39,7 +39,7 @@ jobs:
 
       - name: Bash syntax check
         run: |
-          for f in build.sh scripts/build_seed.sh scripts/e2e_offline_test.sh cmd/* app/scripts/install.sh; do
+          for f in build.sh scripts/build_seed.sh scripts/e2e_offline_test.sh cmd/* app/scripts/install.sh app/scripts/watchdog.sh; do
             bash -n "$f"
           done
 

@@ -104,8 +104,11 @@ class TestHermesFnOSPackaging(unittest.TestCase):
             sup.RUNTIME_DIR = sup.HERMES_HOME / "tools"
             sup.CONFIG_ENV = td_path / "fnos.env"
             sup.TRIGGER_UPDATE_FILE = td_path / ".trigger_update"
+            sup.DEFAULTS_APPLIED_FILE = td_path / ".fnos_defaults_applied"
+            sup.PORTAL_ACTIVE_FILE = td_path / ".portal_active"
+            sup.RUNTIME_ENV_FILE = td_path / ".gateway-runtime.env"
 
-            # Test fallback config.yaml webapp patching
+            # Test fallback config.yaml webapp + default zh patching
             sup.HERMES_HOME.mkdir(parents=True, exist_ok=True)
             (sup.HERMES_HOME / "config.yaml").write_text("model: test\n", encoding="utf-8")
             sup.patch_webapp_config({}, {"HERMES_PORT": "9456"}, lambda _m: None)
@@ -113,6 +116,7 @@ class TestHermesFnOSPackaging(unittest.TestCase):
             self.assertIn("enabled: true", cfg)
             self.assertIn("host: 0.0.0.0", cfg)
             self.assertIn("port: 9456", cfg)
+            self.assertIn("language: zh", cfg)
 
             # Test path relocation for Full offline seed
             bin_dir = sup.INSTALL_DIR / ".venv" / "bin"
@@ -147,12 +151,24 @@ class TestHermesFnOSPackaging(unittest.TestCase):
             patched_html = (sup.PACKAGED_WEBAPP_DIR / "index.html").read_text(encoding="utf-8")
             self.assertIn('name="google" content="notranslate"', patched_html)
             self.assertIn('translate="no"', patched_html)
+            self.assertIn('id="hermes-fnos-i18n-guard"', patched_html)
+            self.assertIn("hermes.fnos.display.language", patched_html)
 
             env_map = sup.build_subprocess_env(sup.current_settings())
             self.assertEqual(env_map["MALLOC_ARENA_MAX"], "2")
+            self.assertEqual(env_map["MALLOC_MMAP_THRESHOLD_"], "65536")
+            self.assertEqual(env_map["MALLOC_TRIM_THRESHOLD_"], "65536")
+            self.assertEqual(env_map["HERMES_FNOS_LOWMEM"], "1")
+            self.assertIn(str(sup.LOWMEM_PYTHONPATH), env_map.get("PYTHONPATH", ""))
             self.assertEqual(env_map["UV_CONCURRENT_INSTALLS"], "2")
             self.assertEqual(env_map["NODE_OPTIONS"], "--max-old-space-size=512")
             self.assertEqual(env_map["HERMES_WEBAPP_DIST"], str(sup.PACKAGED_WEBAPP_DIR))
+
+            sup.write_gateway_runtime_env(env_map, sup.current_settings())
+            runtime_env_text = sup.RUNTIME_ENV_FILE.read_text(encoding="utf-8")
+            self.assertIn("export HERMES_FNOS_LOWMEM=1", runtime_env_text)
+            self.assertIn("export MALLOC_ARENA_MAX=2", runtime_env_text)
+            self.assertIn("export HERMES_WEBAPP_DIST=", runtime_env_text)
 
             # Test stale/broken launcher returning exit 127 is rejected so self-repair triggers
             broken_bin = sup.INSTALL_DIR / ".hermes" / "bin" / "hermes"

@@ -19,10 +19,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$APP_DIR/seed" "$APP_DIR/server" "$APP_DIR/ui" "$APP_DIR/scripts" "$APP_DIR/runtime/bin" "$APP_DIR/runtime/lib" "$VAR_DIR" "$SHARE_DIR"
+mkdir -p "$APP_DIR/seed" "$APP_DIR/server" "$APP_DIR/ui" "$APP_DIR/scripts" "$APP_DIR/runtime/bin" "$APP_DIR/runtime/lib" "$APP_DIR/runtime/lowmem" "$VAR_DIR" "$SHARE_DIR"
 cp -a "$ROOT/app/server/supervisor.py" "$APP_DIR/server/"
 cp -a "$ROOT/app/ui/config" "$APP_DIR/ui/"
-cp -a "$ROOT/app/scripts/install.sh" "$APP_DIR/scripts/"
+cp -a "$ROOT/app/scripts/install.sh" "$ROOT/app/scripts/watchdog.sh" "$APP_DIR/scripts/"
+cp -a "$ROOT/app/runtime/lowmem/sitecustomize.py" "$APP_DIR/runtime/lowmem/"
 if [[ "$SEED_TAR" == *.xz ]]; then
     ln -s "$SEED_TAR" "$APP_DIR/seed/hermes-seed.tar.xz"
 else
@@ -71,16 +72,34 @@ if [ "$READY" -ne 1 ]; then
     exit 1
 fi
 
-echo "==> [E2E 4/4] 验证安全凭据、工作区挂载与平滑停止..."
+echo "==> [E2E 4/4] 验证轻量守护、中文默认、低内存配置、安全凭据与平滑停止..."
 [ ! -f "$VAR_DIR/.pending_password" ] || { echo "✗ 临时密码文件未清除!" >&2; exit 1; }
 grep -q "password_hash:" "$VAR_DIR/home/config.yaml" || { echo "✗ config.yaml 中未写入 password_hash!" >&2; exit 1; }
+grep -qE "language:[[:space:]]*['\"]?zh['\"]?" "$VAR_DIR/home/config.yaml" || { echo "✗ config.yaml 中未写入默认简体中文 language: zh!" >&2; exit 1; }
+grep -q "qqbot" "$VAR_DIR/home/config.yaml" || { echo "✗ config.yaml 中未写入首次低内存插件精简项!" >&2; exit 1; }
+[ -f "$VAR_DIR/.fnos_defaults_applied" ] || { echo "✗ 缺少 .fnos_defaults_applied 标记!" >&2; exit 1; }
 [ -L "$VAR_DIR/home/workspace" ] || { echo "✗ 共享工作区软链接未建立!" >&2; exit 1; }
+grep -q 'id="hermes-fnos-i18n-guard"' "$VAR_DIR/hermes-agent/apps/desktop/dist-webapp/index.html" \
+    || grep -q 'id="hermes-fnos-i18n-guard"' "$VAR_DIR/packaged-webapp/dist-webapp/index.html" \
+    || { echo "✗ dist-webapp/index.html 未注入防重置 i18n 守卫脚本!" >&2; exit 1; }
+
+SUP_PID="$(cat "$VAR_DIR/hermes-supervisor.pid")"
+SUP_COMM="$(cat "/proc/$SUP_PID/comm" 2>/dev/null || true)"
+SUP_RSS_KB="$(awk '/VmRSS:/ {print $2}' "/proc/$SUP_PID/status" 2>/dev/null || echo 0)"
+CHILD_PID="$(cat "$VAR_DIR/gateway-child.pid" 2>/dev/null || true)"
+CHILD_RSS_KB="$(awk '/VmRSS:/ {print $2}' "/proc/$CHILD_PID/status" 2>/dev/null || echo 0)"
+echo "    ✓ 守护进程 PID=$SUP_PID comm=$SUP_COMM RSS=$((SUP_RSS_KB / 1024)) MB | Gateway PID=$CHILD_PID RSS=$((CHILD_RSS_KB / 1024)) MB"
+[ "$SUP_COMM" = "bash" ] || { echo "✗ 守护进程未成功交接为轻量 bash (当前 comm=$SUP_COMM)!" >&2; exit 1; }
 
 TRIM_APPDEST="$APP_DIR" TRIM_PKGVAR="$VAR_DIR" bash "$ROOT/cmd/main" status
 TRIM_APPDEST="$APP_DIR" TRIM_PKGVAR="$VAR_DIR" bash "$ROOT/cmd/main" stop
 sleep 1
 if TRIM_APPDEST="$APP_DIR" TRIM_PKGVAR="$VAR_DIR" bash "$ROOT/cmd/main" status >/dev/null 2>&1; then
     echo "✗ 停止后进程仍在运行!" >&2
+    exit 1
+fi
+if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
+    echo "✗ 停止后 Gateway 子进程仍在运行!" >&2
     exit 1
 fi
 

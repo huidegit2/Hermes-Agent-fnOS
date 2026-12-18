@@ -9,6 +9,7 @@ PATTERNS = [
     "scripts/*.py",
     "app/server/*.py",
     "app/scripts/*.sh",
+    "app/runtime/lowmem/*.py",
     "cmd/*",
     "wizard/*",
     "manifest",

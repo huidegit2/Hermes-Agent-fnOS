@@ -51,7 +51,7 @@ echo "==> [1/6] 校验图标与打包必需文件 (mode=${MODE}, arch=${OUT_SUFF
 for icon in ICON.PNG ICON_256.PNG app/ui/images/icon_64.png app/ui/images/icon_256.png; do
     [ -f "$icon" ] || { echo "缺少必需图标: $icon" >&2; exit 1; }
 done
-for required in manifest config/privilege config/resource app/ui/config app/server/supervisor.py app/scripts/install.sh cmd/main wizard/install wizard/config; do
+for required in manifest config/privilege config/resource app/ui/config app/server/supervisor.py app/scripts/install.sh app/scripts/watchdog.sh app/runtime/lowmem/sitecustomize.py cmd/main wizard/install wizard/config; do
     [ -e "$required" ] || { echo "缺少打包必需项: $required" >&2; exit 1; }
 done
 
@@ -141,6 +141,8 @@ targets = [
     root / "app" / "ui" / "config",
     root / "app" / "server" / "supervisor.py",
     root / "app" / "scripts" / "install.sh",
+    root / "app" / "scripts" / "watchdog.sh",
+    root / "app" / "runtime" / "lowmem" / "sitecustomize.py",
 ]
 targets += list((root / "cmd").glob("*"))
 targets += list((root / "wizard").glob("*"))
@@ -174,7 +176,7 @@ elif [ -n "$WEBAPP_TAR" ] && [ -f "$WEBAPP_TAR" ]; then
     cp "$WEBAPP_TAR" "$STAGE_DIR/app/seed/webapp-dist.tar.gz"
 fi
 
-chmod +x "$STAGE_DIR"/cmd/* "$STAGE_DIR/app/server/supervisor.py" "$STAGE_DIR/app/scripts/install.sh" "$STAGE_DIR"/app/runtime/bin/*
+chmod +x "$STAGE_DIR"/cmd/* "$STAGE_DIR/app/server/supervisor.py" "$STAGE_DIR/app/scripts/install.sh" "$STAGE_DIR/app/scripts/watchdog.sh" "$STAGE_DIR"/app/runtime/bin/*
 
 # Strip any accidental symlinks inside app/ (fnOS installer fails with code 10234 on dangling/relative symlinks)
 find "$STAGE_DIR/app" -type l -delete 2>/dev/null || true
