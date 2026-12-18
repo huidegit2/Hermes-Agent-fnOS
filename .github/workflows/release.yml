@@ -1,0 +1,261 @@
+name: Build and Release FPK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_call:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.6)"
+        required: true
+        type: string
+      ref:
+        description: "Git ref or SHA to build"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Build and verify only without publishing GitHub Release"
+        required: false
+        default: false
+        type: boolean
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "指定版本号（留空则读取 manifest 中的版本）"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "仅构建与 E2E 验证，不发布 GitHub Release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hermes-fpk-release
+  cancel-in-progress: false
+
+jobs:
+  build-full-and-frontend:
+    name: Build Full x86_64 & Prebuilt Static Webapp
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      signed: ${{ steps.sign-prep.outputs.signed }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Resolve version
+        id: meta
+        run: |
+          REQ="${{ inputs.version }}"
+          if [ -z "$REQ" ] && [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            REQ="${GITHUB_REF#refs/tags/v}"
+          fi
+          if [ -z "$REQ" ]; then
+            REQ="$(awk -F= '$1 ~ /^version[[:space:]]*$/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' manifest)"
+          fi
+          echo "version=$REQ" >> "$GITHUB_OUTPUT"
+          echo "Building Hermes Agent fnOS v$REQ"
+
+      - name: Run unit tests
+        run: python3 -m unittest -v tests/test_supervisor.py
+
+      - name: Prepare optional fnOS developer signing certificate
+        id: sign-prep
+        env:
+          KEY_CONTENT: ${{ secrets.FNPACK_KEY }}
+          CERT_CONTENT: ${{ secrets.FNPACK_CERT }}
+        run: |
+          if [ -n "$KEY_CONTENT" ] && [ -n "$CERT_CONTENT" ]; then
+            mkdir -p /tmp/fnpack-sign
+            chmod 700 /tmp/fnpack-sign
+            printf '%s\n' "$KEY_CONTENT" > /tmp/fnpack-sign/developer.key
+            printf '%s\n' "$CERT_CONTENT" > /tmp/fnpack-sign/developer.crt
+            chmod 600 /tmp/fnpack-sign/developer.key /tmp/fnpack-sign/developer.crt
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Developer signing certificate loaded."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "FNPACK_KEY / FNPACK_CERT secrets not set; building unsigned (--nosign) FPK."
+          fi
+
+      - name: Build Full x86_64 seed, static dist-webapp & Full FPK
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          HERMES_BUILD_CACHE: ${{ runner.temp }}/hermes-build-cache
+        run: |
+          mkdir -p "$HERMES_BUILD_CACHE"
+          if [ "${{ steps.sign-prep.outputs.signed }}" = "true" ]; then
+            export FNPACK_KEY=/tmp/fnpack-sign/developer.key
+            export FNPACK_CERT=/tmp/fnpack-sign/developer.crt
+          fi
+          bash ./build.sh full x86
+
+      - name: Live offline E2E verification (relocation + auth + gateway HTTP 200)
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          HERMES_BUILD_CACHE: ${{ runner.temp }}/hermes-build-cache
+        run: |
+          bash ./scripts/e2e_offline_test.sh "$HERMES_BUILD_CACHE/hermes-seed-${VERSION}-x86_64.tar.xz"
+
+      - name: Cleanup signing key
+        if: always()
+        run: rm -rf /tmp/fnpack-sign
+
+      - name: Upload cross-platform static dist-webapp
+        uses: actions/upload-artifact@v4
+        with:
+          name: webapp-dist-${{ steps.meta.outputs.version }}
+          path: ${{ runner.temp }}/hermes-build-cache/webapp-dist-${{ steps.meta.outputs.version }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+      - name: Upload Full x86_64 FPK
+        uses: actions/upload-artifact@v4
+        with:
+          name: fpk-full-x86_64
+          path: dist/com.hermes.agent-full-x86_64.fpk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  build-slim:
+    name: Build Slim FPK (${{ matrix.arch }})
+    needs: build-full-and-frontend
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86, arm]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Download prebuilt static dist-webapp
+        uses: actions/download-artifact@v4
+        with:
+          name: webapp-dist-${{ needs.build-full-and-frontend.outputs.version }}
+          path: ${{ runner.temp }}/hermes-build-cache
+
+      - name: Prepare optional fnOS developer signing certificate
+        id: sign-prep
+        env:
+          KEY_CONTENT: ${{ secrets.FNPACK_KEY }}
+          CERT_CONTENT: ${{ secrets.FNPACK_CERT }}
+        run: |
+          if [ -n "$KEY_CONTENT" ] && [ -n "$CERT_CONTENT" ]; then
+            mkdir -p /tmp/fnpack-sign
+            chmod 700 /tmp/fnpack-sign
+            printf '%s\n' "$KEY_CONTENT" > /tmp/fnpack-sign/developer.key
+            printf '%s\n' "$CERT_CONTENT" > /tmp/fnpack-sign/developer.crt
+            chmod 600 /tmp/fnpack-sign/developer.key /tmp/fnpack-sign/developer.crt
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Slim ${{ matrix.arch }} FPK
+        env:
+          VERSION: ${{ needs.build-full-and-frontend.outputs.version }}
+          HERMES_BUILD_CACHE: ${{ runner.temp }}/hermes-build-cache
+        run: |
+          if [ "${{ steps.sign-prep.outputs.signed }}" = "true" ]; then
+            export FNPACK_KEY=/tmp/fnpack-sign/developer.key
+            export FNPACK_CERT=/tmp/fnpack-sign/developer.crt
+          fi
+          bash ./build.sh slim "${{ matrix.arch }}"
+
+      - name: Cleanup signing key
+        if: always()
+        run: rm -rf /tmp/fnpack-sign
+
+      - name: Upload Slim FPK
+        uses: actions/upload-artifact@v4
+        with:
+          name: fpk-slim-${{ matrix.arch }}
+          path: dist/com.hermes.agent-slim-*.fpk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release
+    if: ${{ !inputs.dry_run }}
+    needs: [build-full-and-frontend, build-slim]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Download all FPK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: fpk-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt & Release Notes
+        env:
+          VERSION: ${{ needs.build-full-and-frontend.outputs.version }}
+          SIGNED: ${{ needs.build-full-and-frontend.outputs.signed }}
+        run: |
+          (cd release-assets && sha256sum *.fpk > SHA256SUMS.txt)
+          ls -lh release-assets/
+          cat release-assets/SHA256SUMS.txt
+
+          SIGN_NOTE="未配置签名密钥（测试构建，\`--nosign\`）"
+          if [ "$SIGNED" = "true" ]; then
+            SIGN_NOTE="已使用飞牛开发者证书签名"
+          fi
+
+          cat > RELEASE_NOTES.md <<EOF
+          ## Hermes Agent for 飞牛 fnOS v${VERSION}（纯原生应用版）
+
+          - **上游版本**：[NousResearch/hermes-agent v${VERSION}](https://github.com/NousResearch/hermes-agent/releases/tag/v${VERSION})（MIT License）
+          - **签名状态**：${SIGN_NOTE}
+          - **端到端验证**：Full 离线包已在 CI 中完成异路径解压、路径重定位、密码鉴权写入与 \`hermes gateway run\` HTTP 200 登录页实测。
+
+          ### 产物选型指南
+
+          | 文件 | 形态 | 架构 | 适用场景 |
+          |---|---|---|---|
+          | \`com.hermes.agent-slim-x86_64.fpk\` | 轻量引导版 (~35 MB) | x86_64 | 推荐常规联网 NAS，内置 \`uv\` 与跨平台预编译静态 Webapp，免 NAS 现场编译 |
+          | \`com.hermes.agent-slim-arm64.fpk\` | 轻量引导版 (~34 MB) | ARM64 (RK3566/RK3588 等) | 专为 ARM64 飞牛优化，4 GB 内存防 OOM 调优 + 免现场 Vite 编译 |
+          | \`com.hermes.agent-full-x86_64.fpk\` | 全量离线预装版 (~548 MB) | x86_64 | 内网/离线环境免下载依赖，解压即用，联网后同样支持 \`hermes update\` |
+
+          ### 校验值 (SHA-256)
+
+          \`\`\`text
+          $(cat release-assets/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.build-full-and-frontend.outputs.version }}
+        run: |
+          TAG="v${VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --title "Hermes Agent fnOS ${TAG}" --notes-file RELEASE_NOTES.md
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Hermes Agent fnOS ${TAG}" \
+              --notes-file RELEASE_NOTES.md
+          fi

@@ -1,0 +1,18 @@
+#!/bin/bash
+
+### Upgrade callback: preserve user data/runtime in $TRIM_PKGVAR and sync custom port to app/ui/config.
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+APP_DIR="${TRIM_APPDEST:-$(cd "$(dirname "$0")/.." && pwd)/app}"
+VAR_DIR="${TRIM_PKGVAR:-/tmp/hermes-agent-fnos}"
+
+if [ -f "$VAR_DIR/fnos.env" ]; then
+    # shellcheck disable=SC1090
+    . "$VAR_DIR/fnos.env" 2>/dev/null || true
+    UI_CONFIG="$APP_DIR/ui/config"
+    if [ -n "${HERMES_PORT:-}" ] && [ -f "$UI_CONFIG" ]; then
+        sed -i -E "s/\"port\"[[:space:]]*:[[:space:]]*\"[0-9]+\"/\"port\": \"$HERMES_PORT\"/g" "$UI_CONFIG" 2>/dev/null || true
+    fi
+fi
+
+exit 0

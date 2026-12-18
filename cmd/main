@@ -1,0 +1,132 @@
+#!/bin/bash
+
+### Hermes Agent native fnOS lifecycle entry: start / stop / status.
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+APP_DIR="${TRIM_APPDEST:-$(cd "$(dirname "$0")/.." && pwd)/app}"
+VAR_DIR="${TRIM_PKGVAR:-/tmp/hermes-agent-fnos}"
+DATA_SHARE_FIRST="${TRIM_DATA_SHARE_PATHS%%:*}"
+
+PID_FILE="$VAR_DIR/hermes-supervisor.pid"
+LOG_FILE="$VAR_DIR/hermes-fnos.log"
+
+mkdir -p "$VAR_DIR" "$VAR_DIR/home" "$VAR_DIR/userhome" "$VAR_DIR/cache" "$VAR_DIR/tmp" 2>/dev/null || true
+if [ -n "$DATA_SHARE_FIRST" ]; then
+    mkdir -p "$DATA_SHARE_FIRST" 2>/dev/null || true
+fi
+
+fail_with_reason() {
+    local msg="$1"
+    echo "[hermes-fnos] $msg" >> "$LOG_FILE" 2>/dev/null || true
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "$msg" > "$TRIM_TEMP_LOGFILE" 2>/dev/null || true
+    fi
+    echo "$msg" >&2
+    exit 1
+}
+
+is_running() {
+    if [ -f "$PID_FILE" ]; then
+        local pid
+        pid=$(cat "$PID_FILE" 2>/dev/null)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+start_app() {
+    if is_running; then
+        echo "Hermes Agent is already running (PID: $(cat "$PID_FILE" 2>/dev/null))"
+        return 0
+    fi
+    rm -f "$PID_FILE" 2>/dev/null || true
+
+    local PY_BIN=""
+    PY_BIN="$(command -v python3 2>/dev/null || true)"
+    if [ -z "$PY_BIN" ]; then
+        fail_with_reason "未找到系统 python3，无法启动 Hermes Agent 引导服务"
+    fi
+
+    # Rotate log if > 5 MB
+    if [ -f "$LOG_FILE" ]; then
+        local log_size
+        log_size=$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)
+        if [ "$log_size" -gt 5242880 ]; then
+            mv -f "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null || : > "$LOG_FILE" 2>/dev/null || true
+        fi
+    fi
+
+    echo "[hermes-fnos] Starting supervisor ($PY_BIN $APP_DIR/server/supervisor.py)" >> "$LOG_FILE" 2>/dev/null || true
+    HERMES_APP_DIR="$APP_DIR" \
+    TRIM_PKGVAR="$VAR_DIR" \
+    TRIM_DATA_SHARE_PATHS="${TRIM_DATA_SHARE_PATHS:-}" \
+    TRIM_DATA_ACCESSIBLE_PATHS="${TRIM_DATA_ACCESSIBLE_PATHS:-}" \
+    nohup "$PY_BIN" "$APP_DIR/server/supervisor.py" >> "$LOG_FILE" 2>&1 < /dev/null &
+
+    local pid=$!
+    echo "$pid" > "$PID_FILE" 2>/dev/null || true
+
+    local i
+    for i in 1 2 3 4; do
+        sleep 1
+        if ! kill -0 "$pid" 2>/dev/null; then
+            local tail_log=""
+            tail_log=$(tail -n 6 "$LOG_FILE" 2>/dev/null | tr '\n' ' ')
+            rm -f "$PID_FILE" 2>/dev/null || true
+            fail_with_reason "Hermes Agent 启动后立即退出。最近日志: ${tail_log:-（无）}"
+        fi
+    done
+
+    echo "Hermes Agent started successfully (PID: $pid)"
+    return 0
+}
+
+stop_app() {
+    if [ -f "$PID_FILE" ]; then
+        local pid
+        pid=$(cat "$PID_FILE" 2>/dev/null)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            local count=0
+            while kill -0 "$pid" 2>/dev/null && [ "$count" -lt 12 ]; do
+                sleep 1
+                count=$((count + 1))
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+                kill -9 "$pid" 2>/dev/null || true
+            fi
+            echo "Hermes Agent stopped (PID: $pid)"
+        fi
+        rm -f "$PID_FILE" 2>/dev/null || true
+    fi
+    # Clean up any orphaned gateway or update child scoped to this package's VAR_DIR
+    pkill -f "$VAR_DIR/hermes-agent" 2>/dev/null || true
+    return 0
+}
+
+status_app() {
+    if is_running; then
+        echo "running"
+        return 0
+    fi
+    echo "stopped"
+    return 3
+}
+
+case "$1" in
+    start)
+        start_app
+        ;;
+    stop)
+        stop_app
+        ;;
+    status)
+        status_app
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|status}" >&2
+        exit 1
+        ;;
+esac

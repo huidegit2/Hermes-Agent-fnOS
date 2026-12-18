@@ -1,0 +1,78 @@
+#!/bin/bash
+
+### Install callback: validate wizard inputs, save fnos.env & one-shot password, sync desktop entry.
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+APP_DIR="${TRIM_APPDEST:-$(cd "$(dirname "$0")/.." && pwd)/app}"
+VAR_DIR="${TRIM_PKGVAR:-/tmp/hermes-agent-fnos}"
+DATA_SHARE_FIRST="${TRIM_DATA_SHARE_PATHS%%:*}"
+
+mkdir -p "$VAR_DIR" "$VAR_DIR/home" "$VAR_DIR/userhome" "$VAR_DIR/cache" "$VAR_DIR/tmp" 2>/dev/null || true
+if [ -n "$DATA_SHARE_FIRST" ]; then
+    mkdir -p "$DATA_SHARE_FIRST" 2>/dev/null || true
+fi
+chmod 755 "$VAR_DIR" 2>/dev/null || true
+chmod 700 "$VAR_DIR/home" "$VAR_DIR/userhome" 2>/dev/null || true
+
+fail_cfg() {
+    local msg="$1"
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "$msg" > "$TRIM_TEMP_LOGFILE" 2>/dev/null || true
+    fi
+    echo "$msg" >&2
+    exit 1
+}
+
+is_valid_port() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]
+}
+
+PORT="${hermes_port:-9120}"
+USERNAME="${hermes_username:-admin}"
+PASSWORD="${hermes_password:-}"
+PROXY="${hermes_proxy:-}"
+CHANNEL="${hermes_channel:-stable}"
+
+if ! is_valid_port "$PORT"; then
+    fail_cfg "Web 端口无效（需为 1024–65535 之间的数字）：$PORT"
+fi
+if [ -z "$USERNAME" ]; then
+    fail_cfg "管理员账号不能为空"
+fi
+if [ "${#PASSWORD}" -lt 6 ]; then
+    fail_cfg "管理员密码长度不能少于 6 位"
+fi
+if [ "$CHANNEL" != "stable" ] && [ "$CHANNEL" != "main" ]; then
+    CHANNEL="stable"
+fi
+
+# Persist settings cleanly using python3 shlex quoting (avoids injection / special-char bugs)
+python3 - "$VAR_DIR/fnos.env" "$PORT" "$USERNAME" "$PROXY" "$CHANNEL" <<'PY'
+import os, shlex, sys
+path, port, user, proxy, channel = sys.argv[1:6]
+lines = [
+    f"HERMES_CHANNEL={shlex.quote(channel)}",
+    f"HERMES_PORT={shlex.quote(port)}",
+    f"HERMES_PROXY={shlex.quote(proxy.strip())}",
+    f"HERMES_USERNAME={shlex.quote(user.strip())}",
+]
+with open(path, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+os.chmod(path, 0o600)
+PY
+
+# Save one-shot password (consumed & deleted immediately by supervisor.py into scrypt hash)
+umask 077
+printf '%s\n' "$PASSWORD" > "$VAR_DIR/.pending_password"
+chmod 600 "$VAR_DIR/.pending_password" 2>/dev/null || true
+
+# Sync fnOS desktop icon port
+UI_CONFIG="$APP_DIR/ui/config"
+if [ -f "$UI_CONFIG" ]; then
+    sed -i -E "s/\"port\"[[:space:]]*:[[:space:]]*\"[0-9]+\"/\"port\": \"$PORT\"/g" "$UI_CONFIG" 2>/dev/null || true
+fi
+
+exit 0

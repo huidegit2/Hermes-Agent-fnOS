@@ -1,0 +1,89 @@
+[
+  {
+    "stepTitle": "运行与更新配置",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "修改保存后请在应用中心重启「Hermes Agent」使新端口/密码/代理生效。勾选「立即执行上游更新」后重启，将自动运行官方 hermes update 原地更新并保留全部数据与记忆。"
+      },
+      {
+        "type": "text",
+        "field": "hermes_port",
+        "label": "Web 工作台端口",
+        "initValue": "9120",
+        "placeholder": "默认 9120",
+        "helpText": "范围 1024–65535，修改后会自动同步飞牛桌面快捷入口",
+        "rules": [
+          {
+            "required": true,
+            "message": "请输入 Web 端口"
+          },
+          {
+            "pattern": "^[0-9]{4,5}$",
+            "message": "请输入 1024–65535 之间的纯数字端口"
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "hermes_username",
+        "label": "管理员账号",
+        "initValue": "admin",
+        "placeholder": "默认 admin",
+        "rules": [
+          {
+            "required": true,
+            "message": "请输入管理员账号"
+          }
+        ]
+      },
+      {
+        "type": "password",
+        "field": "hermes_password",
+        "label": "重置管理员密码（可选）",
+        "initValue": "",
+        "placeholder": "留空保持原密码不变",
+        "helpText": "如需修改密码请输入 6 位以上新密码；留空则沿用现有登录凭据"
+      },
+      {
+        "type": "text",
+        "field": "hermes_proxy",
+        "label": "HTTP/HTTPS 代理（可选）",
+        "initValue": "",
+        "placeholder": "例如 http://192.168.1.2:7890（留空直连）"
+      },
+      {
+        "type": "select",
+        "field": "hermes_channel",
+        "label": "上游更新通道",
+        "initValue": "stable",
+        "options": [
+          {
+            "label": "stable（官方稳定发行版，推荐）",
+            "value": "stable"
+          },
+          {
+            "label": "main（上游最新开发分支）",
+            "value": "main"
+          }
+        ]
+      },
+      {
+        "type": "select",
+        "field": "hermes_trigger_update",
+        "label": "上游原地更新动作",
+        "initValue": "false",
+        "options": [
+          {
+            "label": "不更新（保持当前版本正常启动）",
+            "value": "false"
+          },
+          {
+            "label": "下次启动时执行官方 hermes update 原地更新",
+            "value": "true"
+          }
+        ]
+      }
+    ]
+  }
+]

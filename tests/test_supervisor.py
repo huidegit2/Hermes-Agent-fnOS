@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Unit & integration tests for Hermes Agent native fnOS packaging."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent.parent
+SUPERVISOR_PATH = ROOT / "app" / "server" / "supervisor.py"
+
+
+def load_supervisor():
+    spec = importlib.util.spec_from_file_location("hermes_fnos_supervisor", SUPERVISOR_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class TestHermesFnOSPackaging(unittest.TestCase):
+    def test_metadata_and_wizards_valid(self) -> None:
+        manifest_text = (ROOT / "manifest").read_text(encoding="utf-8")
+        self.assertIn("display_name          = Hermes Agent", manifest_text)
+        self.assertIn("appname               = com.hermes.agent", manifest_text)
+        for rel in ("config/privilege", "config/resource", "app/ui/config", "wizard/install", "wizard/config", "wizard/upgrade", "wizard/uninstall"):
+            data = json.loads((ROOT / rel).read_text(encoding="utf-8"))
+            self.assertIsNotNone(data, f"{rel} should parse as JSON")
+        for icon in ("ICON.PNG", "ICON_256.PNG", "app/ui/images/icon_64.png", "app/ui/images/icon_256.png"):
+            p = ROOT / icon
+            self.assertTrue(p.is_file() and p.stat().st_size > 1000, f"missing icon {icon}")
+
+    def test_callbacks_and_port_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            app_dir = td_path / "app"
+            var_dir = td_path / "var"
+            share_dir = td_path / "share" / "workspace"
+            (app_dir / "ui").mkdir(parents=True)
+            shutil.copy2(ROOT / "app" / "ui" / "config", app_dir / "ui" / "config")
+
+            env = os.environ.copy()
+            env.update({
+                "TRIM_APPDEST": str(app_dir),
+                "TRIM_PKGVAR": str(var_dir),
+                "TRIM_DATA_SHARE_PATHS": str(share_dir),
+                "hermes_port": "9234",
+                "hermes_username": "tester",
+                "hermes_password": "secret-password-123",
+                "hermes_proxy": "http://192.168.1.2:7890",
+                "hermes_channel": "main",
+            })
+            res = subprocess.run(["bash", str(ROOT / "cmd" / "install_callback")], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+            ui_cfg = json.loads((app_dir / "ui" / "config").read_text(encoding="utf-8"))
+            self.assertEqual(ui_cfg[".url"]["com.hermes.agent.Application"]["port"], "9234")
+            self.assertTrue((var_dir / ".pending_password").is_file())
+            self.assertEqual((var_dir / ".pending_password").read_text(encoding="utf-8").strip(), "secret-password-123")
+            self.assertTrue(share_dir.is_dir())
+
+            # Test config_callback triggering upstream update while keeping password untouched
+            env["hermes_port"] = "9345"
+            env["hermes_password"] = ""
+            env["hermes_trigger_update"] = "true"
+            res2 = subprocess.run(["bash", str(ROOT / "cmd" / "config_callback")], env=env, capture_output=True, text=True)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertTrue((var_dir / ".trigger_update").is_file())
+            ui_cfg2 = json.loads((app_dir / "ui" / "config").read_text(encoding="utf-8"))
+            self.assertEqual(ui_cfg2[".url"]["com.hermes.agent.Application"]["port"], "9345")
+
+            # Test upgrade_callback restoring custom port over fresh default app/ui/config
+            shutil.copy2(ROOT / "app" / "ui" / "config", app_dir / "ui" / "config")
+            res3 = subprocess.run(["bash", str(ROOT / "cmd" / "upgrade_callback")], env=env, capture_output=True, text=True)
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            ui_cfg3 = json.loads((app_dir / "ui" / "config").read_text(encoding="utf-8"))
+            self.assertEqual(ui_cfg3[".url"]["com.hermes.agent.Application"]["port"], "9345")
+
+    def test_supervisor_portal_and_relocation(self) -> None:
+        sup = load_supervisor()
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            sup.VAR_DIR = td_path
+            sup.HOME_DIR = td_path / "userhome"
+            sup.HERMES_HOME = td_path / "home"
+            sup.INSTALL_DIR = td_path / "hermes-agent"
+            sup.RUNTIME_DIR = sup.HERMES_HOME / "tools"
+            sup.CONFIG_ENV = td_path / "fnos.env"
+            sup.TRIGGER_UPDATE_FILE = td_path / ".trigger_update"
+
+            # Test fallback config.yaml webapp patching
+            sup.HERMES_HOME.mkdir(parents=True, exist_ok=True)
+            (sup.HERMES_HOME / "config.yaml").write_text("model: test\n", encoding="utf-8")
+            sup.patch_webapp_config({}, {"HERMES_PORT": "9456"}, lambda _m: None)
+            cfg = (sup.HERMES_HOME / "config.yaml").read_text(encoding="utf-8")
+            self.assertIn("enabled: true", cfg)
+            self.assertIn("host: 0.0.0.0", cfg)
+            self.assertIn("port: 9456", cfg)
+
+            # Test path relocation for Full offline seed
+            bin_dir = sup.INSTALL_DIR / ".venv" / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            script = bin_dir / "hermes-test"
+            script.write_text("#!/tmp/old-seed/hermes-agent/.venv/bin/python\nprint('ok')\n", encoding="utf-8")
+            sup.relocate_seed_paths("/tmp/old-seed", str(td_path), lambda _m: None)
+            self.assertIn(str(td_path), script.read_text(encoding="utf-8"))
+
+            # Test ANSI stripping and pre-seeded declined packages
+            self.assertEqual(sup.strip_ansi("\x1b[36mvite v8.3.7\x1b[39m"), "vite v8.3.7")
+            sup.preseed_declined_packages(lambda _m: None)
+            declined_files = list((sup.HERMES_HOME / "installs").glob("*/declined-packages.json"))
+            self.assertEqual(len(declined_files), 1)
+            declined_data = json.loads(declined_files[0].read_text(encoding="utf-8"))
+            self.assertIn("chromium", declined_data["declined"])
+            self.assertIn("cua-driver", declined_data["declined"])
+
+            # Test bundled static dist-webapp fast-path extraction + notranslate injection + low-RAM env
+            import tarfile as _tf
+            sup.PACKAGED_WEBAPP_DIR = td_path / "packaged-webapp" / "dist-webapp"
+            sup.PACKAGED_WEBAPP_STAMP = td_path / "packaged-webapp" / ".archive-stamp"
+            fake_dist = td_path / "fake-dist" / "dist-webapp"
+            fake_dist.mkdir(parents=True)
+            (fake_dist / "index.html").write_text("<!doctype html><html><head><title>Hermes</title></head><body>ok</body></html>", encoding="utf-8")
+            fake_tar = td_path / "webapp-dist.tar.gz"
+            with _tf.open(fake_tar, "w:gz") as tf:
+                tf.add(fake_dist, arcname="dist-webapp")
+            sup.WEBAPP_DIST_ARCHIVE = fake_tar
+            self.assertTrue(sup.install_bundled_webapp_dist(lambda _m: None))
+            self.assertTrue(sup.webapp_dist_ready())
+            patched_html = (sup.PACKAGED_WEBAPP_DIR / "index.html").read_text(encoding="utf-8")
+            self.assertIn('name="google" content="notranslate"', patched_html)
+            self.assertIn('translate="no"', patched_html)
+
+            env_map = sup.build_subprocess_env(sup.current_settings())
+            self.assertEqual(env_map["MALLOC_ARENA_MAX"], "2")
+            self.assertEqual(env_map["UV_CONCURRENT_INSTALLS"], "2")
+            self.assertEqual(env_map["NODE_OPTIONS"], "--max-old-space-size=512")
+            self.assertEqual(env_map["HERMES_WEBAPP_DIST"], str(sup.PACKAGED_WEBAPP_DIR))
+
+            # Test stale/broken launcher returning exit 127 is rejected so self-repair triggers
+            broken_bin = sup.INSTALL_DIR / ".hermes" / "bin" / "hermes"
+            broken_bin.parent.mkdir(parents=True, exist_ok=True)
+            broken_bin.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
+            os.chmod(broken_bin, 0o755)
+            self.assertFalse(sup.is_hermes_cli_installed(env_map))
+            self.assertFalse(sup.is_hermes_installed(env_map))
+
+            # Healthy launcher returning exit 0 passes
+            broken_bin.write_text("#!/bin/sh\necho 'hermes 1.0.6'\nexit 0\n", encoding="utf-8")
+            os.chmod(broken_bin, 0o755)
+            self.assertTrue(sup.is_hermes_cli_installed(env_map))
+            self.assertTrue(sup.is_hermes_installed(env_map))
+
+            # Test live portal HTTP endpoints & official Hermes @nous-research/ui palette
+            port = free_port()
+            state = sup.PortalState("bootstrap")
+            state.emit("\x1b[32m测试日志行\x1b[39m")
+            srv = sup.ReusableHTTPServer(("127.0.0.1", port), sup.make_portal_handler(state))
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
+                    html_body = r.read().decode("utf-8")
+                    self.assertIn("#170d02", html_body)
+                    self.assertIn("#ffac02", html_body)
+                    self.assertIn("HERMES", html_body)
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5) as r:
+                    status_json = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(status_json["mode"], "bootstrap")
+                    self.assertEqual(len(status_json["steps"]), 5)
+                    self.assertTrue(any("测试日志行" in line and "\x1b" not in line for line in status_json["logs"]))
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/retry",
+                    data=json.dumps({"proxy": "http://127.0.0.1:7890", "channel": "main"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                saved = sup.current_settings()
+                self.assertEqual(saved["HERMES_PROXY"], "http://127.0.0.1:7890")
+                self.assertEqual(saved["HERMES_CHANNEL"], "main")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

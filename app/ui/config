@@ -1,0 +1,17 @@
+{
+  ".url": {
+    "com.hermes.agent.Application": {
+      "title": "Hermes Agent",
+      "icon": "images/icon_{0}.png",
+      "type": "url",
+      "protocol": "http",
+      "port": "9120",
+      "url": "/",
+      "allUsers": false,
+      "control": {
+        "accessPerm": "editable",
+        "fullScreen": true
+      }
+    }
+  }
+}

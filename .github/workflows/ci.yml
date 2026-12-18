@@ -1,0 +1,47 @@
+name: CI Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify LF line endings and no UTF-8 BOM
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+          patterns = [
+              "build.sh", "scripts/*.sh", "scripts/*.py", "app/server/*.py",
+              "app/scripts/*.sh", "cmd/*", "wizard/*", "manifest", "config/*", "app/ui/config"
+          ]
+          bad = []
+          for pat in patterns:
+              for p in Path(".").glob(pat):
+                  if not p.is_file():
+                      continue
+                  raw = p.read_bytes()
+                  if raw.startswith(b"\xef\xbb\xbf"):
+                      bad.append(f"UTF-8 BOM found: {p}")
+                  if b"\r" in raw:
+                      bad.append(f"CR/CRLF found: {p}")
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("All scripts and configs are clean LF without BOM.")
+          PY
+
+      - name: Bash syntax check
+        run: |
+          for f in build.sh scripts/build_seed.sh scripts/e2e_offline_test.sh cmd/* app/scripts/install.sh; do
+            bash -n "$f"
+          done
+
+      - name: Run unit tests
+        run: python3 -m unittest -v tests/test_supervisor.py

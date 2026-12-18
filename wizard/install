@@ -1,0 +1,92 @@
+[
+  {
+    "stepTitle": "服务与登录设置",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "Hermes Agent 局域网访问默认启用安全登录鉴权。请设置 Web 端口与管理员登录账号密码；安装后可随时在「应用中心 → Hermes Agent → 配置」修改。"
+      },
+      {
+        "type": "text",
+        "field": "hermes_port",
+        "label": "Web 工作台端口",
+        "initValue": "9120",
+        "placeholder": "默认 9120",
+        "helpText": "用于局域网访问 Hermes Agent Webapp 工作台（范围 1024–65535）",
+        "rules": [
+          {
+            "required": true,
+            "message": "请输入 Web 端口"
+          },
+          {
+            "pattern": "^[0-9]{4,5}$",
+            "message": "请输入 1024–65535 之间的纯数字端口"
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "field": "hermes_username",
+        "label": "管理员账号",
+        "initValue": "admin",
+        "placeholder": "默认 admin",
+        "rules": [
+          {
+            "required": true,
+            "message": "请输入管理员账号"
+          }
+        ]
+      },
+      {
+        "type": "password",
+        "field": "hermes_password",
+        "label": "管理员密码",
+        "placeholder": "至少 6 位登录密码",
+        "helpText": "用于登录 Hermes Agent Web 工作台，仅以 scrypt 哈希保存在本地配置中",
+        "rules": [
+          {
+            "required": true,
+            "message": "请输入管理员登录密码"
+          },
+          {
+            "min": 6,
+            "message": "密码长度不能少于 6 位"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "stepTitle": "网络与更新通道",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "如 NAS 所在网络访问 GitHub / PyPI / 海外模型 API 较慢，可在此填写局域网 HTTP 代理；轻量引导版首次启动会自动拉取官方最新稳定版并完成初始化。"
+      },
+      {
+        "type": "text",
+        "field": "hermes_proxy",
+        "label": "HTTP/HTTPS 代理（可选）",
+        "initValue": "",
+        "placeholder": "例如 http://192.168.1.2:7890（留空直连）",
+        "helpText": "同时用于首次引导、后续 hermes update 更新与 Agent 出站请求"
+      },
+      {
+        "type": "select",
+        "field": "hermes_channel",
+        "label": "上游更新通道",
+        "initValue": "stable",
+        "options": [
+          {
+            "label": "stable（官方稳定发行版，推荐）",
+            "value": "stable"
+          },
+          {
+            "label": "main（上游最新开发分支）",
+            "value": "main"
+          }
+        ]
+      }
+    ]
+  }
+]
