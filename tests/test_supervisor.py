@@ -160,10 +160,16 @@ class TestHermesFnOSPackaging(unittest.TestCase):
         portal_theme = importlib.util.module_from_spec(theme)
         assert theme.loader is not None
         theme.loader.exec_module(portal_theme)
-        login_source = (ROOT / ".." / "upstream-hermes/hermes_cli/dashboard_auth/login_page.py").read_text(encoding="utf-8")
-        template_start = login_source.index("_LOGIN_HTML_TEMPLATE = \"\"\"") + len("_LOGIN_HTML_TEMPLATE = \"\"\"")
-        template_end = login_source.index("\"\"", template_start)
-        upstream_template = login_source[template_start:template_end]
+        upstream_template = """<!doctype html>
+<html><head>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Example">
+<style>
+  :root {{ --background: #170d02; }}
+</style>
+</head><body><main>
+<div class="brand">Nous<span class="dot"></span>Research</div>
+<div class="provider-list">{provider_buttons}</div>
+</main>{password_script}</body></html>"""
         themed_login = portal_theme.style_login(upstream_template, ".test { color: #0000f2; }")
         self.assertIn('id="hermes-fnos-theme"', themed_login)
         self.assertIn("color: #0000f2", themed_login)
