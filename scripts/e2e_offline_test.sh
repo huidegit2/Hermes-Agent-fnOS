@@ -21,7 +21,7 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$APP_DIR/seed" "$APP_DIR/server" "$APP_DIR/ui" "$APP_DIR/scripts" "$APP_DIR/runtime/bin" "$APP_DIR/runtime/lib" "$APP_DIR/runtime/lowmem" "$VAR_DIR" "$SHARE_DIR"
-cp -a "$ROOT/app/server/supervisor.py" "$APP_DIR/server/"
+cp -a "$ROOT/app/server/supervisor.py" "$ROOT/app/server/portal_auth.py" "$APP_DIR/server/"
 cp -a "$ROOT/app/ui/config" "$APP_DIR/ui/"
 cp -a "$ROOT/app/scripts/install.sh" "$ROOT/app/scripts/watchdog.sh" "$APP_DIR/scripts/"
 cp -a "$ROOT/app/runtime/lowmem/sitecustomize.py" "$APP_DIR/runtime/lowmem/"
