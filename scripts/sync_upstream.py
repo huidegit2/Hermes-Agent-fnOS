@@ -163,7 +163,7 @@ def write_github_output(values: dict[str, str]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="", help="Explicit upstream tag to sync (e.g. v1.0.7)")
+    parser.add_argument("--tag", default="", help="Explicit upstream tag to sync (e.g. v1.0.6)")
     parser.add_argument("--force", action="store_true", help="Sync even if version matches local manifest")
     parser.add_argument("--check-only", action="store_true", help="Check upstream version without modifying files")
     args = parser.parse_args()

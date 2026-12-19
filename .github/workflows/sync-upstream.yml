@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "指定同步的上游版本 Tag（例如 v1.0.7；留空自动检查最新稳定版）"
+        description: "指定同步的上游版本 Tag（例如 v1.0.6；留空自动检查最新稳定版）"
         required: false
         default: ""
         type: string
