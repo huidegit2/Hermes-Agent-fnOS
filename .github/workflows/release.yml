@@ -67,6 +67,9 @@ jobs:
           if [ -z "$REQ" ]; then
             REQ="$(awk -F= '$1 ~ /^version[[:space:]]*$/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' manifest)"
           fi
+          if [[ "$REQ" == v* ]]; then
+            REQ="${REQ#v}"
+          fi
           if ! [[ "$REQ" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid version: $REQ" >&2
             exit 1
