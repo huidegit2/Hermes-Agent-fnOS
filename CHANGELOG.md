@@ -16,6 +16,13 @@
 - 后端初始化时在未显式设置 `display.language` 的情况下默认写入 `display.language: zh`（`preserve_keys` 持久化，不覆盖用户手动切换的其他语言）。
 - 向预编译静态前端 `index.html` 注入轻量 `hermes-fnos-i18n-guard` 脚本，将用户在设置页切换的语言与后端 `config.yaml` 及 `localStorage` 双向同步，并在未配置时按浏览器语言自动默认中文，彻底解决默认英文与刷新后变回英文的问题。
 
+## [1.0.6-fnos.3] - 2026-12-19
+
+### 下载加速与来源审计
+- 首装/应用配置增加下载源选项：华为云、阿里云、腾讯云 PyPI 镜像仅用于加速 Python 依赖；Git 源码保持官方 GitHub，避免镜像内容/稳定版 tag 与上游不一致。
+- 可选择预设 PyPI 源或自定义 PyPI HTTPS simple 索引；配置经 shell-safe quoting 写入权限 `0600` 的 `fnos.env`，失败页重试、应用重启和 `.fpk` 升级均保留。
+- 不改变官方 uv/GitHub Release 下载与 SHA256 校验；依赖锁文件的 hash 校验保持上游默认。镜像失败时可回切官方直连或使用 HTTP/HTTPS 代理。
+
 ## [1.0.6] - 2026-12-18
 
 ### 新增

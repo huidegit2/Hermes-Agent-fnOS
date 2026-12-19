@@ -54,6 +54,27 @@
       },
       {
         "type": "select",
+        "field": "hermes_mirror",
+        "label": "下载加速源",
+        "initValue": "direct",
+        "options": [
+          { "label": "直连官方源（默认）", "value": "direct" },
+          { "label": "华为云 PyPI（仅依赖包加速）", "value": "huawei" },
+          { "label": "阿里云 PyPI（仅依赖包加速）", "value": "aliyun" },
+          { "label": "腾讯云 PyPI（仅依赖包加速）", "value": "tencent" },
+          { "label": "自定义镜像地址", "value": "custom" }
+        ],
+        "helpText": "GitHub 源码默认仍走官方地址；镜像仅用于 PyPI 依赖。自定义地址需填写 HTTPS simple 索引。"
+      },
+      {
+        "type": "text",
+        "field": "hermes_pypi_index",
+        "label": "自定义 PyPI simple 地址（可选）",
+        "initValue": "",
+        "placeholder": "例如 https://mirrors.aliyun.com/pypi/simple/"
+      },
+      {
+        "type": "select",
         "field": "hermes_channel",
         "label": "上游更新通道",
         "initValue": "stable",

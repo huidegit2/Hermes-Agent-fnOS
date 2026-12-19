@@ -6,7 +6,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PATTERNS = [
     "build.sh",
     "scripts/*.sh",
-    "scripts/*.py",
+    "tests/*.py",
     "app/server/*.py",
     "app/scripts/*.sh",
     "app/runtime/lowmem/*.py",

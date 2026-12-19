@@ -68,7 +68,7 @@ jobs:
           echo "Building Hermes Agent fnOS v$REQ"
 
       - name: Run unit tests
-        run: python3 -m unittest -v tests/test_supervisor.py
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
 
       - name: Prepare optional fnOS developer signing certificate
         id: sign-prep

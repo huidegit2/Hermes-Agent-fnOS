@@ -19,7 +19,7 @@ jobs:
           import sys
           patterns = [
               "build.sh", "scripts/*.sh", "scripts/*.py", "app/server/*.py",
-              "app/scripts/*.sh", "app/runtime/lowmem/*.py", "cmd/*", "wizard/*", "manifest", "config/*", "app/ui/config"
+              "app/scripts/*.sh", "app/runtime/lowmem/*.py", "tests/*.py", "cmd/*", "wizard/*", "manifest", "config/*", "app/ui/config"
           ]
           bad = []
           for pat in patterns:
@@ -44,4 +44,4 @@ jobs:
           done
 
       - name: Run unit tests
-        run: python3 -m unittest -v tests/test_supervisor.py
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v

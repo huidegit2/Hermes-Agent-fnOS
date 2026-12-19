@@ -123,6 +123,8 @@ def current_settings() -> dict[str, str]:
         "HERMES_USERNAME": env_data.get("HERMES_USERNAME") or "admin",
         "HERMES_PROXY": env_data.get("HERMES_PROXY") or "",
         "HERMES_CHANNEL": env_data.get("HERMES_CHANNEL") if env_data.get("HERMES_CHANNEL") in ("stable", "main") else "stable",
+        "HERMES_MIRROR": env_data.get("HERMES_MIRROR") or "direct",
+        "HERMES_PYPI_INDEX": env_data.get("HERMES_PYPI_INDEX") or "",
     }
 
 
@@ -155,6 +157,9 @@ def build_subprocess_env(settings: dict[str, str]) -> dict[str, str]:
     env["HERMES_RUNTIME_DIR"] = str(RUNTIME_DIR)
     env["UV_CACHE_DIR"] = str(CACHE_DIR / "uv")
     env["UV_PYTHON_INSTALL_DIR"] = str(RUNTIME_DIR / "uv-python")
+    # A system-wide uv config or site config must not override the selected per-app index.
+    env["UV_NO_CONFIG"] = "1"
+    env["PIP_CONFIG_FILE"] = "/dev/null"
     env["PYTHONUTF8"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
     env["CI"] = "1"
@@ -193,6 +198,13 @@ def build_subprocess_env(settings: dict[str, str]) -> dict[str, str]:
             env[key] = proxy
         else:
             env.pop(key, None)
+    # Remove inherited index values so clearing a mirror or switching to direct mode works after watchdog exec.
+    for key in ("UV_INDEX_URL", "PIP_INDEX_URL"):
+        env.pop(key, None)
+    pypi_index = settings.get("HERMES_PYPI_INDEX", "").strip()
+    if pypi_index:
+        env["UV_INDEX_URL"] = pypi_index
+        env["PIP_INDEX_URL"] = pypi_index
     env["NO_PROXY"] = "127.0.0.1,localhost,::1"
     env["no_proxy"] = "127.0.0.1,localhost,::1"
     return env
@@ -381,7 +393,9 @@ def run_logged_cmd(
     input_text: str | None = None,
     on_line=None,
 ) -> int:
-    emit(f"$ {' '.join(shlex.quote(c) for c in cmd)}")
+    # Avoid writing password-stdin values or credential-bearing argv into the bootstrap log.
+    printable = "<redacted command>" if input_text is not None else " ".join(shlex.quote(c) for c in cmd)
+    emit(f"$ {printable}")
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd) if cwd else None,
@@ -723,6 +737,23 @@ def run_online_bootstrap(env: dict[str, str], settings: dict[str, str], state: P
         elif "building the hermes command" in low or "syncing bundled skills" in low or "installed default plugin" in low:
             state.set_step(2, "正在同步内置 Skills、默认插件与启动命令...")
 
+    install_env = dict(env)
+    requested_index = settings.get("HERMES_PYPI_INDEX", "").strip()
+    mirror = settings.get("HERMES_MIRROR", "direct")
+    if mirror in {"huawei", "aliyun", "tencent"} and not requested_index:
+        requested_index = {
+            "huawei": "https://repo.huaweicloud.com/repository/pypi/simple/",
+            "aliyun": "https://mirrors.aliyun.com/pypi/simple/",
+            "tencent": "https://mirrors.cloud.tencent.com/pypi/simple/",
+        }[mirror]
+    pypi_index = settings.get("HERMES_PYPI_INDEX", "").strip()
+    if pypi_index:
+        install_env["UV_INDEX_URL"] = pypi_index
+        install_env["PIP_INDEX_URL"] = pypi_index
+        install_env["UV_NO_CONFIG"] = "1"
+        install_env["PIP_CONFIG_FILE"] = "/dev/null"
+        state.emit(f"Python 依赖下载使用 PyPI 镜像：{pypi_index}")
+
     rc = run_logged_cmd(
         [
             "bash",
@@ -738,12 +769,12 @@ def run_online_bootstrap(env: dict[str, str], settings: dict[str, str], state: P
             "--skip-computer-use",
             "--no-gateway-service",
         ],
-        env,
+        install_env,
         state.emit,
         on_line=track_stage,
     )
     if rc != 0:
-        raise RuntimeError(f"官方引导安装失败 (exit {rc})。如为国内网络问题，请在下方填写 HTTP 代理后重试。")
+        raise RuntimeError(f"官方引导安装失败 (exit {rc})。如为国内网络问题，请选择可信下载镜像或填写 HTTP 代理后重试。")
 
     state.set_step(3, "正在装配 Hermes Desktop Webapp 前端与安全鉴权...")
     if not webapp_dist_ready():
@@ -922,6 +953,8 @@ class PortalState:
                 "elapsed_sec": int(time.time() - self.started_at),
                 "logs": list(self.logs),
                 "proxy": settings["HERMES_PROXY"],
+                "mirror": settings.get("HERMES_MIRROR", "direct"),
+                "pypi_index": settings.get("HERMES_PYPI_INDEX", ""),
                 "channel": settings["HERMES_CHANNEL"],
                 "port": settings["HERMES_PORT"],
                 "can_skip_update": self.mode == "update" and is_hermes_installed(),
@@ -1281,6 +1314,20 @@ PORTAL_HTML = """<!doctype html>
         <label for="proxy">HTTP / HTTPS 代理（国内网络拉取上游建议填写）</label>
         <input id="proxy" placeholder="例如 http://192.168.1.2:7890（留空直连）">
       </div>
+      <div class="field" style="max-width:190px">
+        <label for="mirror">下载加速源</label>
+        <select id="mirror">
+          <option value="direct">直连官方源</option>
+          <option value="huawei">华为云 PyPI</option>
+          <option value="aliyun">阿里云 PyPI</option>
+          <option value="tencent">腾讯云 PyPI</option>
+          <option value="custom">自定义镜像</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="pypiIndex">自定义 PyPI simple 地址（可选）</label>
+        <input id="pypiIndex" placeholder="https://mirrors.aliyun.com/pypi/simple/">
+      </div>
       <div class="field" style="max-width:170px">
         <label for="channel">上游更新通道</label>
         <select id="channel">
@@ -1329,6 +1376,8 @@ async function poll() {
     if (!initializedForm) {
       document.getElementById('proxy').value = data.proxy || '';
       document.getElementById('channel').value = data.channel || 'stable';
+      document.getElementById('mirror').value = data.mirror || 'direct';
+      document.getElementById('pypiIndex').value = data.pypi_index || '';
       initializedForm = true;
     }
 
@@ -1411,7 +1460,9 @@ async function doRetry() {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
         proxy: document.getElementById('proxy').value.trim(),
-        channel: document.getElementById('channel').value
+        channel: document.getElementById('channel').value,
+        mirror: document.getElementById('mirror').value,
+        pypi_index: document.getElementById('pypiIndex').value.trim()
       })
     });
   } finally {
@@ -1476,6 +1527,14 @@ def make_portal_handler(state: PortalState):
                     cfg["HERMES_PROXY"] = str(data.get("proxy") or "").strip()
                 if data.get("channel") in ("stable", "main"):
                     cfg["HERMES_CHANNEL"] = data["channel"]
+                if data.get("mirror") in ("direct", "huawei", "aliyun", "tencent", "custom"):
+                    cfg["HERMES_MIRROR"] = data["mirror"]
+                if "pypi_index" in data:
+                    custom_index = str(data.get("pypi_index") or "").strip()
+                    if custom_index and (not custom_index.startswith("https://") or len(custom_index) > 2048):
+                        self._send_json(400, {"error": "PyPI 镜像必须是 HTTPS 地址且不超过 2048 字符"})
+                        return
+                    cfg["HERMES_PYPI_INDEX"] = custom_index
                 save_env_file(CONFIG_ENV, cfg)
                 with state.lock:
                     state.status = "running"
@@ -1607,6 +1666,10 @@ def write_gateway_runtime_env(env: dict[str, str], settings: dict[str, str]) -> 
         "HERMES_RUNTIME_DIR",
         "HERMES_WEBAPP_DIST",
         "HERMES_FNOS_LOWMEM",
+        "UV_INDEX_URL",
+        "PIP_INDEX_URL",
+        "UV_NO_CONFIG",
+        "PIP_CONFIG_FILE",
         "UV_CACHE_DIR",
         "UV_PYTHON_INSTALL_DIR",
         "UV_CONCURRENT_DOWNLOADS",
@@ -1629,7 +1692,7 @@ def write_gateway_runtime_env(env: dict[str, str], settings: dict[str, str]) -> 
         "NO_PROXY",
         "no_proxy",
     )
-    unset_keys = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+    unset_keys = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "UV_INDEX_URL", "PIP_INDEX_URL", "UV_NO_CONFIG", "PIP_CONFIG_FILE")
     lines = [
         f"export HERMES_PORT={shlex.quote(settings['HERMES_PORT'])}",
         f"export HERMES_BIN={shlex.quote(str(hermes_bin()))}",

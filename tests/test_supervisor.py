@@ -47,6 +47,38 @@ class TestHermesFnOSPackaging(unittest.TestCase):
             p = ROOT / icon
             self.assertTrue(p.is_file() and p.stat().st_size > 1000, f"missing icon {icon}")
 
+    def test_stale_install_guard_preserves_data_and_refuses_outside_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            appdata = root / "appdata"
+            install = appdata / "hermes-agent"
+            install.mkdir(parents=True)
+            marker = install / "important-user-file.txt"
+            marker.write_text("preserve", encoding="utf-8")
+            install_sh = (ROOT / "app" / "scripts" / "install.sh").read_text(encoding="utf-8")
+            stage_at = install_sh.index("stage_repository()")
+            start = install_sh.index('        if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then', stage_at)
+            end = install_sh.index('        mkdir -p "$(dirname "$INSTALL_DIR")"', start)
+            guard = install_sh[start:end]
+            prelude = "#!/usr/bin/env bash\nset -e\nfail() { echo \"$1\" >&2; exit 1; }\nlog_warn() { echo \"$1\"; }\nrecover_install_dir() {\nINSTALL_DIR=\"$1\"\nTRIM_PKGVAR=\"$2\"\n"
+            script = root / "guard-test.sh"
+            script.write_text(prelude + guard + "}\nrecover_install_dir \"$1\" \"$2\"\n", encoding="utf-8")
+            result = subprocess.run(["bash", str(script), str(install), str(appdata)], text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            backups = list(appdata.glob("hermes-agent.broken-*"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual((backups[0] / marker.name).read_text(encoding="utf-8"), "preserve")
+            self.assertFalse(install.exists())
+
+            outside = root / "outside"
+            outside.mkdir()
+            unsafe_target = outside / "hermes-agent"
+            unsafe_target.mkdir()
+            bad = subprocess.run(["bash", str(script), str(unsafe_target), str(appdata)], text=True, capture_output=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertTrue(unsafe_target.exists())
+            self.assertIn("outside the app-data recovery boundary", bad.stderr)
+
     def test_callbacks_and_port_sync(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -161,6 +193,8 @@ class TestHermesFnOSPackaging(unittest.TestCase):
             self.assertEqual(env_map["HERMES_FNOS_LOWMEM"], "1")
             self.assertIn(str(sup.LOWMEM_PYTHONPATH), env_map.get("PYTHONPATH", ""))
             self.assertEqual(env_map["UV_CONCURRENT_INSTALLS"], "2")
+            self.assertEqual(env_map["UV_NO_CONFIG"], "1")
+            self.assertEqual(env_map["PIP_CONFIG_FILE"], "/dev/null")
             self.assertEqual(env_map["NODE_OPTIONS"], "--max-old-space-size=512")
             self.assertEqual(env_map["HERMES_WEBAPP_DIST"], str(sup.PACKAGED_WEBAPP_DIR))
 
@@ -169,6 +203,8 @@ class TestHermesFnOSPackaging(unittest.TestCase):
             self.assertIn("export HERMES_FNOS_LOWMEM=1", runtime_env_text)
             self.assertIn("export MALLOC_ARENA_MAX=2", runtime_env_text)
             self.assertIn("export HERMES_WEBAPP_DIST=", runtime_env_text)
+            self.assertIn("unset UV_INDEX_URL", runtime_env_text)
+            self.assertIn("unset PIP_INDEX_URL", runtime_env_text)
 
             # Test stale/broken launcher returning exit 127 is rejected so self-repair triggers
             broken_bin = sup.INSTALL_DIR / ".hermes" / "bin" / "hermes"

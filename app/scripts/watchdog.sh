@@ -85,7 +85,9 @@ sync_before_respawn() {
         HERMES_APP_DIR="$APP_DIR" \
         TRIM_PKGVAR="$VAR_DIR" \
         TRIM_DATA_SHARE_PATHS="${TRIM_DATA_SHARE_PATHS:-}" \
-        TRIM_DATA_ACCESSIBLE_PATHS="${TRIM_DATA_ACCESSIBLE_PATHS:-}" \
+        HERMES_REPO_URL=${HERMES_REPO_URL:-} \
+        UV_INDEX_URL=${UV_INDEX_URL:-} \
+        PIP_INDEX_URL=${PIP_INDEX_URL:-} \
         python3 "$SUPERVISOR_PY" --sync-only || true
     fi
     load_runtime_env

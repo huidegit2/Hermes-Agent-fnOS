@@ -49,12 +49,31 @@ if [ "$CHANNEL" != "stable" ] && [ "$CHANNEL" != "main" ]; then
     CHANNEL="stable"
 fi
 
+MIRROR="${hermes_mirror:-direct}"
+PYPI_INDEX="${hermes_pypi_index:-}"
+case "$MIRROR" in
+    direct) PYPI_INDEX="" ;;
+    huawei) PYPI_INDEX="https://repo.huaweicloud.com/repository/pypi/simple/" ;;
+    aliyun) PYPI_INDEX="https://mirrors.aliyun.com/pypi/simple/" ;;
+    tencent) PYPI_INDEX="https://mirrors.cloud.tencent.com/pypi/simple/" ;;
+    custom) ;;
+    *) MIRROR="direct"; PYPI_INDEX="" ;;
+esac
+if [ "$MIRROR" = "custom" ] && [ -n "$PYPI_INDEX" ]; then
+    case "$PYPI_INDEX" in https://*) ;; *) fail_cfg "自定义 PyPI 镜像必须使用 HTTPS" ;; esac
+fi
+if [ -n "$PYPI_INDEX" ] && [ "${#PYPI_INDEX}" -gt 2048 ]; then
+    fail_cfg "PyPI 镜像地址长度不能超过 2048 字符"
+fi
+
 # Persist settings cleanly using python3 shlex quoting (avoids injection / special-char bugs)
-python3 - "$VAR_DIR/fnos.env" "$PORT" "$USERNAME" "$PROXY" "$CHANNEL" <<'PY'
+python3 - "$VAR_DIR/fnos.env" "$PORT" "$USERNAME" "$PROXY" "$CHANNEL" "$MIRROR" "$PYPI_INDEX" <<'PY'
 import os, shlex, sys
-path, port, user, proxy, channel = sys.argv[1:6]
+path, port, user, proxy, channel, mirror, pypi = sys.argv[1:8]
 lines = [
     f"HERMES_CHANNEL={shlex.quote(channel)}",
+    f"HERMES_MIRROR={shlex.quote(mirror)}",
+    f"HERMES_PYPI_INDEX={shlex.quote(pypi.strip())}",
     f"HERMES_PORT={shlex.quote(port)}",
     f"HERMES_PROXY={shlex.quote(proxy.strip())}",
     f"HERMES_USERNAME={shlex.quote(user.strip())}",

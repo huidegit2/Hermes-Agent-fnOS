@@ -937,10 +937,22 @@ stage_repository() {
         # <dir>/tree, so a pre-existing destination must be empty (we take
         # the empty dir over) or we refuse: whatever lives there is not ours.
         if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
-            if [ -d "$INSTALL_DIR" ] && [ ! -L "$INSTALL_DIR" ] && [ -z "$(ls -A "$INSTALL_DIR")" ]; then
-                rmdir "$INSTALL_DIR" || fail "cannot replace empty $INSTALL_DIR" filesystem_error
+            # Never delete unknown contents. Keep a timestamped backup and only auto-move
+            # a real directory (not a symlink) inside the configured app-data root.
+            if [ -d "$INSTALL_DIR" ] && [ ! -L "$INSTALL_DIR" ]; then
+                local appdata_root parent resolved_dir resolved_root broken
+                appdata_root="${TRIM_PKGVAR:-$(dirname "$INSTALL_DIR")}"
+                parent="$(CDPATH="" cd "$(dirname "$INSTALL_DIR")" 2>/dev/null && pwd -P)" || parent=""
+                resolved_dir="$(CDPATH="" cd "$INSTALL_DIR" 2>/dev/null && pwd -P)" || resolved_dir=""
+                resolved_root="$(CDPATH="" cd "$appdata_root" 2>/dev/null && pwd -P)" || resolved_root=""
+                if [ -z "$parent" ] || [ -z "$resolved_dir" ] || [ -z "$resolved_root" ] || [ "$parent" != "$resolved_root" ]; then
+                    fail "$INSTALL_DIR is not a checkout and is outside the app-data recovery boundary; no files were moved. Inspect it manually or choose another --dir." dir_not_checkout
+                fi
+                broken="${INSTALL_DIR}.broken-$(date -u +%Y%m%d-%H%M%S)-$$"
+                log_warn "$INSTALL_DIR is not a usable Hermes checkout; preserving it at $broken before a fresh clone"
+                mv -- "$INSTALL_DIR" "$broken" || fail "cannot preserve stale directory at $broken" filesystem_error
             else
-                fail "$INSTALL_DIR exists and is not a Hermes git checkout. Move it aside, or install elsewhere with --dir <path>." dir_not_checkout
+                fail "$INSTALL_DIR exists and is not a real directory/checkout (possibly a symlink). Refusing to replace it automatically." dir_not_checkout
             fi
         fi
         mkdir -p "$(dirname "$INSTALL_DIR")"
