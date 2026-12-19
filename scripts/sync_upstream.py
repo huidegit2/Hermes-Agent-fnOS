@@ -56,10 +56,17 @@ def parse_version_tuple(ver: str) -> tuple[int, int, int]:
     return (int(parts[0]), int(parts[1]), int(parts[2]))
 
 
+def validate_version(ver: str) -> str:
+    match = SEMVER_RE.fullmatch(ver.strip())
+    if not match:
+        raise ValueError(f"Unsupported version format: {ver}")
+    return match.group(1)
+
+
 def fetch_latest_tag() -> str:
     data = json.loads(http_get(f"https://api.github.com/repos/{UPSTREAM_REPO}/releases/latest").decode("utf-8"))
     tag = str(data.get("tag_name") or "").strip()
-    if not SEMVER_RE.match(tag):
+    if not SEMVER_RE.fullmatch(tag):
         raise RuntimeError(f"Unexpected upstream release tag: {tag!r}")
     return tag
 
@@ -163,12 +170,14 @@ def main() -> int:
 
     local_ver = read_local_version()
     tag = args.tag.strip() or fetch_latest_tag()
-    upstream_ver = tag.lstrip("v")
+    upstream_ver = validate_version(tag)
 
     print(f"Local version:    {local_ver}")
     print(f"Upstream release: {tag} ({upstream_ver})")
 
     newer = parse_version_tuple(upstream_ver) > parse_version_tuple(local_ver)
+    if parse_version_tuple(upstream_ver) < parse_version_tuple(local_ver):
+        raise RuntimeError(f"Refusing to downgrade local version {local_ver} to {upstream_ver}")
     should_sync = args.force or newer or bool(args.tag.strip())
 
     if args.check_only or not should_sync:

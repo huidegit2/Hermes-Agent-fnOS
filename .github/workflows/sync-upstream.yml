@@ -44,12 +44,19 @@ jobs:
         id: sync
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_TAG: ${{ inputs.tag }}
+          FORCE_SYNC: ${{ inputs.force }}
         run: |
+          set -euo pipefail
           ARGS=()
-          if [ -n "${{ inputs.tag }}" ]; then
-            ARGS+=(--tag "${{ inputs.tag }}")
+          if [ -n "$UPSTREAM_TAG" ]; then
+            if ! [[ "$UPSTREAM_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Invalid upstream tag: $UPSTREAM_TAG" >&2
+              exit 1
+            fi
+            ARGS+=(--tag "$UPSTREAM_TAG")
           fi
-          if [ "${{ inputs.force }}" = "true" ]; then
+          if [ "$FORCE_SYNC" = "true" ]; then
             ARGS+=(--force)
           fi
           python3 scripts/sync_upstream.py "${ARGS[@]}"
@@ -64,6 +71,14 @@ jobs:
         run: |
           VER="${{ steps.sync.outputs.version }}"
           TAG="v${VER}"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "Local tag $TAG already exists; refusing to move it" >&2
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "Remote tag $TAG already exists; refusing to replace it" >&2
+            exit 1
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add manifest CHANGELOG.md README.md build.sh app/server/supervisor.py app/scripts/install.sh app/scripts/watchdog.sh app/runtime/lowmem/ tests/ assets/ ICON.PNG ICON_256.PNG app/ui/images/ UPSTREAM_LICENSE wizard/ cmd/ .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/sync-upstream.yml scripts/e2e_offline_test.sh scripts/fix_lf.py docs/
@@ -71,8 +86,8 @@ jobs:
             git commit -m "chore: sync upstream Hermes Agent ${TAG}"
             git push origin main
           fi
-          git tag -f "$TAG"
-          git push -f origin "refs/tags/${TAG}"
+          git tag "$TAG"
+          git push origin "refs/tags/${TAG}"
           echo "ref=refs/tags/${TAG}" >> "$GITHUB_OUTPUT"
 
   release:

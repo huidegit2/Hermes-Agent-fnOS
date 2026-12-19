@@ -53,7 +53,12 @@ READY=0
 LAST_HTTP=""
 for i in $(seq 1 120); do
     LAST_HTTP="$(curl -sS -iL --max-time 3 "http://127.0.0.1:${PORT}/" 2>/dev/null || true)"
-    if echo "$LAST_HTTP" | grep -qiE "hermes|sign in|login|__HERMES|<!doctype html" && ! echo "$LAST_HTTP" | grep -q "正在准备运行环境"; then
+    HTTP_CODE="$(printf '%s\n' "$LAST_HTTP" | awk 'BEGIN { IGNORECASE=1 } /^HTTP\// { code=$2 } END { print code }')"
+    if [ "$HTTP_CODE" = "200" ] && echo "$LAST_HTTP" | grep -qiE "hermes|sign in|login|__HERMES|<!doctype html" && ! echo "$LAST_HTTP" | grep -q "正在准备运行环境"; then
+        if echo "$LAST_HTTP" | grep -q 'id="login"'; then
+            sleep 1
+            continue
+        fi
         READY=1
         echo "    ✓ 检测到官方 Hermes Webapp 已在端口 $PORT 响应 (第 ${i} 秒)!"
         echo "--- HTTP 响应头摘要 ---"

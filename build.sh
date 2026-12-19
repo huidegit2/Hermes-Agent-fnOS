@@ -140,6 +140,7 @@ targets = [
     root / "config" / "resource",
     root / "app" / "ui" / "config",
     root / "app" / "server" / "supervisor.py",
+    root / "app" / "server" / "portal_auth.py",
     root / "app" / "scripts" / "install.sh",
     root / "app" / "scripts" / "watchdog.sh",
     root / "app" / "runtime" / "lowmem" / "sitecustomize.py",

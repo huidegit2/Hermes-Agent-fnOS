@@ -82,13 +82,16 @@ load_runtime_env() {
 
 sync_before_respawn() {
     if [ -f "$SUPERVISOR_PY" ] && command -v python3 >/dev/null 2>&1; then
-        HERMES_APP_DIR="$APP_DIR" \
-        TRIM_PKGVAR="$VAR_DIR" \
-        TRIM_DATA_SHARE_PATHS="${TRIM_DATA_SHARE_PATHS:-}" \
-        HERMES_REPO_URL=${HERMES_REPO_URL:-} \
-        UV_INDEX_URL=${UV_INDEX_URL:-} \
-        PIP_INDEX_URL=${PIP_INDEX_URL:-} \
-        python3 "$SUPERVISOR_PY" --sync-only || true
+        if ! HERMES_APP_DIR="$APP_DIR" \
+            TRIM_PKGVAR="$VAR_DIR" \
+            TRIM_DATA_SHARE_PATHS="${TRIM_DATA_SHARE_PATHS:-}" \
+            HERMES_REPO_URL="${HERMES_REPO_URL:-}" \
+            UV_INDEX_URL="${UV_INDEX_URL:-}" \
+            PIP_INDEX_URL="${PIP_INDEX_URL:-}" \
+            python3 "$SUPERVISOR_PY" --sync-only; then
+            log_msg "Gateway configuration sync failed; stopping watchdog to avoid starting with stale settings"
+            exit 78
+        fi
     fi
     load_runtime_env
 }

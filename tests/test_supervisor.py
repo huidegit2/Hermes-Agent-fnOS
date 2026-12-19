@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import importlib.util
+from http.cookiejar import CookieJar
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -135,6 +139,7 @@ class TestHermesFnOSPackaging(unittest.TestCase):
             sup.INSTALL_DIR = td_path / "hermes-agent"
             sup.RUNTIME_DIR = sup.HERMES_HOME / "tools"
             sup.CONFIG_ENV = td_path / "fnos.env"
+            sup.PENDING_PASS_FILE = td_path / ".pending_password"
             sup.TRIGGER_UPDATE_FILE = td_path / ".trigger_update"
             sup.DEFAULTS_APPLIED_FILE = td_path / ".fnos_defaults_applied"
             sup.PORTAL_ACTIVE_FILE = td_path / ".portal_active"
@@ -197,6 +202,11 @@ class TestHermesFnOSPackaging(unittest.TestCase):
             self.assertEqual(env_map["PIP_CONFIG_FILE"], "/dev/null")
             self.assertEqual(env_map["NODE_OPTIONS"], "--max-old-space-size=512")
             self.assertEqual(env_map["HERMES_WEBAPP_DIST"], str(sup.PACKAGED_WEBAPP_DIR))
+            self.assertEqual(sup.resolve_pypi_index({"HERMES_MIRROR": "huawei"}), "https://repo.huaweicloud.com/repository/pypi/simple/")
+            self.assertEqual(sup.resolve_pypi_index({"HERMES_MIRROR": "aliyun"}), "https://mirrors.aliyun.com/pypi/simple/")
+            self.assertEqual(sup.resolve_pypi_index({"HERMES_MIRROR": "tencent"}), "https://mirrors.cloud.tencent.com/pypi/simple/")
+            self.assertEqual(sup.resolve_pypi_index({"HERMES_MIRROR": "custom", "HERMES_PYPI_INDEX": "https://pypi.example/simple/"}), "https://pypi.example/simple/")
+            self.assertEqual(sup.resolve_pypi_index({"HERMES_MIRROR": "direct", "HERMES_PYPI_INDEX": "https://stale.example/simple/"}), "")
 
             sup.write_gateway_runtime_env(env_map, sup.current_settings())
             runtime_env_text = sup.RUNTIME_ENV_FILE.read_text(encoding="utf-8")
@@ -217,26 +227,99 @@ class TestHermesFnOSPackaging(unittest.TestCase):
             # Healthy launcher returning exit 0 passes
             broken_bin.write_text("#!/bin/sh\necho 'hermes 1.0.6'\nexit 0\n", encoding="utf-8")
             os.chmod(broken_bin, 0o755)
-            self.assertTrue(sup.is_hermes_cli_installed(env_map))
-            self.assertTrue(sup.is_hermes_installed(env_map))
+            if os.name == "nt":
+                self.assertFalse(sup.is_hermes_cli_installed(env_map))
+                self.assertFalse(sup.is_hermes_installed(env_map))
+            else:
+                self.assertTrue(sup.is_hermes_cli_installed(env_map))
+                self.assertTrue(sup.is_hermes_installed(env_map))
 
             # Test live portal HTTP endpoints & official Hermes @nous-research/ui palette
             port = free_port()
             state = sup.PortalState("bootstrap")
+            sup.PENDING_PASS_FILE.unlink(missing_ok=True)
+            salt = b"abcdefghijklmnop"
+            digest = hashlib.scrypt(b"portal-test-password", salt=salt, n=2**14, r=8, p=1, dklen=32)
+            encoded_hash = f"scrypt$16384$8$1${base64.b64encode(salt).decode()}${base64.b64encode(digest).decode()}"
+            import portal_auth
+            auth_config = td_path / "auth-config.yaml"
+            pending = td_path / "pending-password"
+            missing_pending = td_path / "missing-password"
+            def write_auth_config(username: str = "admin") -> None:
+                auth_config.write_text(
+                    f'dashboard:\n  basic_auth:\n    username: {username}\n    password_hash: "{encoded_hash}"\n',
+                    encoding="utf-8",
+                )
+
+            write_auth_config()
+            with mock.patch.dict(os.environ, {
+                "HERMES_DASHBOARD_BASIC_AUTH_USERNAME": "",
+                "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD": "",
+                "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH": "",
+            }):
+                self.assertTrue(portal_auth.authenticate("admin", "portal-test-password", "wizard-user", pending, auth_config, "scrypt-client"))
+                self.assertFalse(portal_auth.authenticate("admin", "wrong-password", "wizard-user", pending, auth_config, "scrypt-client"))
+            pending.write_text("temporary-secret\n", encoding="utf-8")
+            self.assertTrue(portal_auth.authenticate("wizard-user", "temporary-secret", "wizard-user", pending, auth_config, "pending-client"))
+            self.assertFalse(portal_auth.authenticate("wizard-user", "wrong-password", "wizard-user", pending, auth_config, "pending-client"))
+            with mock.patch.dict(os.environ, {
+                "HERMES_DASHBOARD_BASIC_AUTH_USERNAME": "env-user",
+                "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD": "env-secret",
+                "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH": "",
+            }):
+                self.assertTrue(portal_auth.authenticate("env-user", "env-secret", "wizard-user", missing_pending, auth_config, "env-client"))
+                self.assertFalse(portal_auth.authenticate("env-user", "wrong-password", "wizard-user", missing_pending, auth_config, "env-client"))
+            with mock.patch.dict(os.environ, {
+                "HERMES_DASHBOARD_BASIC_AUTH_USERNAME": "",
+                "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD": "",
+                "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH": "",
+            }):
+                write_auth_config(username="service-user")
+                self.assertTrue(portal_auth.authenticate("service-user", "portal-test-password", "wizard-user", missing_pending, auth_config, "config-username-client"))
+                auth_config.write_text("dashboard:\n  basic_auth:\n    username: legacy-user\n    password: legacy-secret\n", encoding="utf-8")
+                self.assertTrue(portal_auth.authenticate("legacy-user", "legacy-secret", "wizard-user", missing_pending, auth_config, "legacy-password-client"))
+            for _ in range(portal_auth._AUTH_FAILURE_LIMIT):
+                self.assertFalse(portal_auth.authenticate("admin", "wrong-password", "wizard-user", missing_pending, auth_config, "locked-client"))
+            self.assertFalse(portal_auth._begin_attempt("locked-client"))
+            self.assertEqual(portal_auth.redact_url_credentials("git+https://alice:secret@example.test/repo"), "git+https://[redacted]@example.test/repo")
+
+            (sup.HERMES_HOME / "config.yaml").write_text(
+                "dashboard:\n  basic_auth:\n    username: admin\n    password_hash: \"" + encoded_hash + "\"\n", encoding="utf-8"
+            )
             state.emit("\x1b[32m测试日志行\x1b[39m")
+            state.set_error("访问 https://user:secret@example.test/bootstrap 失败")
+            self.assertNotIn("secret", state.snapshot()["error"])
+            state.status = "running"
+            state.error = ""
             srv = sup.ReusableHTTPServer(("127.0.0.1", port), sup.make_portal_handler(state))
             t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
             t.start()
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
                     html_body = r.read().decode("utf-8")
+                    self.assertIn("/api/login", html_body)
                     self.assertIn("#170d02", html_body)
                     self.assertIn("#ffac02", html_body)
-                    self.assertIn("HERMES", html_body)
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5) as r:
+                    self.assertIn("Hermes Agent", html_body)
+                with self.assertRaises(urllib.error.HTTPError) as denied:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5)
+                self.assertEqual(denied.exception.code, 401)
+                cookie_jar = CookieJar()
+                opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookie_jar))
+                login_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/login",
+                    data=json.dumps({"username": "admin", "password": "portal-test-password"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST",
+                )
+                with opener.open(login_req, timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                self.assertTrue(any(c.name == "hermes_portal_session" for c in cookie_jar))
+                with opener.open(f"http://127.0.0.1:{port}/api/status", timeout=5) as r:
                     status_json = json.loads(r.read().decode("utf-8"))
                     self.assertEqual(status_json["mode"], "bootstrap")
                     self.assertEqual(len(status_json["steps"]), 5)
+                    self.assertNotIn("proxy", status_json)
+                    self.assertNotIn("pypi_index", status_json)
                     self.assertTrue(any("测试日志行" in line and "\x1b" not in line for line in status_json["logs"]))
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/retry",
@@ -244,7 +327,8 @@ class TestHermesFnOSPackaging(unittest.TestCase):
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=5) as r:
+                req.add_header("Origin", f"http://127.0.0.1:{port}")
+                with opener.open(req, timeout=5) as r:
                     self.assertEqual(r.status, 200)
                 saved = sup.current_settings()
                 self.assertEqual(saved["HERMES_PROXY"], "http://127.0.0.1:7890")

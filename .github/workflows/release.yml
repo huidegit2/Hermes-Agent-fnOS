@@ -56,13 +56,25 @@ jobs:
 
       - name: Resolve version
         id: meta
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          REQ="${{ inputs.version }}"
+          set -euo pipefail
+          REQ="$REQUESTED_VERSION"
           if [ -z "$REQ" ] && [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             REQ="${GITHUB_REF#refs/tags/v}"
           fi
           if [ -z "$REQ" ]; then
             REQ="$(awk -F= '$1 ~ /^version[[:space:]]*$/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' manifest)"
+          fi
+          if ! [[ "$REQ" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version: $REQ" >&2
+            exit 1
+          fi
+          MANIFEST_VERSION="$(awk -F= '$1 ~ /^version[[:space:]]*$/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' manifest)"
+          if [ "$REQ" != "$MANIFEST_VERSION" ]; then
+            echo "Requested version must match manifest version $MANIFEST_VERSION" >&2
+            exit 1
           fi
           echo "version=$REQ" >> "$GITHUB_OUTPUT"
           echo "Building Hermes Agent fnOS v$REQ"
@@ -252,8 +264,8 @@ jobs:
         run: |
           TAG="v${VERSION}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
-            gh release edit "$TAG" --title "Hermes Agent fnOS ${TAG}" --notes-file RELEASE_NOTES.md
+            echo "Release $TAG already exists. Refusing to overwrite immutable release assets." >&2
+            exit 1
           else
             gh release create "$TAG" release-assets/* \
               --title "Hermes Agent fnOS ${TAG}" \

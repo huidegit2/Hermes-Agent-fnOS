@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import collections
 import hashlib
+from http.cookies import SimpleCookie
 import http.server
 import json
 import os
@@ -31,6 +32,10 @@ import time
 import urllib.parse
 
 APP_DIR = Path(os.environ.get("HERMES_APP_DIR") or Path(__file__).resolve().parent.parent)
+SERVER_DIR = Path(__file__).resolve().parent
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+import portal_auth
 VAR_DIR = Path(os.environ.get("TRIM_PKGVAR") or "/tmp/hermes-agent-fnos")
 HOME_DIR = VAR_DIR / "userhome"
 HERMES_HOME = VAR_DIR / "home"
@@ -407,6 +412,7 @@ def run_logged_cmd(
         encoding="utf-8",
         errors="replace",
         bufsize=1,
+        start_new_session=True,
     )
     with _CHILD_LOCK:
         global _CHILD_PROC
@@ -738,21 +744,17 @@ def run_online_bootstrap(env: dict[str, str], settings: dict[str, str], state: P
             state.set_step(2, "正在同步内置 Skills、默认插件与启动命令...")
 
     install_env = dict(env)
-    requested_index = settings.get("HERMES_PYPI_INDEX", "").strip()
     mirror = settings.get("HERMES_MIRROR", "direct")
-    if mirror in {"huawei", "aliyun", "tencent"} and not requested_index:
-        requested_index = {
-            "huawei": "https://repo.huaweicloud.com/repository/pypi/simple/",
-            "aliyun": "https://mirrors.aliyun.com/pypi/simple/",
-            "tencent": "https://mirrors.cloud.tencent.com/pypi/simple/",
-        }[mirror]
-    pypi_index = settings.get("HERMES_PYPI_INDEX", "").strip()
+    pypi_index = resolve_pypi_index(settings)
     if pypi_index:
         install_env["UV_INDEX_URL"] = pypi_index
         install_env["PIP_INDEX_URL"] = pypi_index
         install_env["UV_NO_CONFIG"] = "1"
         install_env["PIP_CONFIG_FILE"] = "/dev/null"
         state.emit(f"Python 依赖下载使用 PyPI 镜像：{pypi_index}")
+    else:
+        install_env.pop("UV_INDEX_URL", None)
+        install_env.pop("PIP_INDEX_URL", None)
 
     rc = run_logged_cmd(
         [
@@ -783,6 +785,21 @@ def run_online_bootstrap(env: dict[str, str], settings: dict[str, str], state: P
             rc = run_logged_cmd([str(hermes_bin()), "webapp", "--build-only"], env, state.emit, cwd=INSTALL_DIR)
             if rc != 0:
                 raise RuntimeError(f"Webapp 前端构建失败 (exit {rc})")
+
+
+def resolve_pypi_index(settings: dict[str, str]) -> str:
+    """Resolve the selected mirror once, including built-in and custom indexes."""
+    mirror = settings.get("HERMES_MIRROR", "direct")
+    if mirror == "direct":
+        return ""
+    built_in = {
+        "huawei": "https://repo.huaweicloud.com/repository/pypi/simple/",
+        "aliyun": "https://mirrors.aliyun.com/pypi/simple/",
+        "tencent": "https://mirrors.cloud.tencent.com/pypi/simple/",
+    }
+    if mirror in built_in:
+        return built_in[mirror]
+    return settings.get("HERMES_PYPI_INDEX", "").strip() if mirror == "custom" else ""
 
 
 def run_upstream_update(env: dict[str, str], settings: dict[str, str], state: PortalState) -> None:
@@ -915,6 +932,7 @@ class PortalState:
 
     def emit(self, line: str) -> None:
         clean = strip_ansi(line)
+        clean = portal_auth.redact_url_credentials(clean)
         log_line(clean)
         with self.lock:
             self.logs.append(f"[{time.strftime('%H:%M:%S')}] {clean}")
@@ -927,10 +945,11 @@ class PortalState:
         self.emit(f"==> {phase}")
 
     def set_error(self, err: str) -> None:
+        clean_error = portal_auth.redact_url_credentials(strip_ansi(err))
         with self.lock:
             self.status = "error"
-            self.error = err
-        self.emit(f"✗ {err}")
+            self.error = clean_error
+        self.emit(f"✗ {clean_error}")
 
     def set_handing_off(self) -> None:
         with self.lock:
@@ -952,9 +971,9 @@ class PortalState:
                 "error": self.error,
                 "elapsed_sec": int(time.time() - self.started_at),
                 "logs": list(self.logs),
-                "proxy": settings["HERMES_PROXY"],
+                "proxy_configured": bool(settings["HERMES_PROXY"]),
                 "mirror": settings.get("HERMES_MIRROR", "direct"),
-                "pypi_index": settings.get("HERMES_PYPI_INDEX", ""),
+                "has_custom_pypi_index": settings.get("HERMES_MIRROR") == "custom" and bool(settings.get("HERMES_PYPI_INDEX", "")),
                 "channel": settings["HERMES_CHANNEL"],
                 "port": settings["HERMES_PORT"],
                 "can_skip_update": self.mode == "update" and is_hermes_installed(),
@@ -1313,6 +1332,7 @@ PORTAL_HTML = """<!doctype html>
       <div class="field">
         <label for="proxy">HTTP / HTTPS 代理（国内网络拉取上游建议填写）</label>
         <input id="proxy" placeholder="例如 http://192.168.1.2:7890（留空直连）">
+        <label style="display:flex;align-items:center;gap:8px;margin-top:8px"><input id="clearProxy" type="checkbox" style="width:auto">清除当前已保存代理</label>
       </div>
       <div class="field" style="max-width:190px">
         <label for="mirror">下载加速源</label>
@@ -1374,10 +1394,9 @@ async function poll() {
     if (!res.ok) throw new Error('status ' + res.status);
     const data = await res.json();
     if (!initializedForm) {
-      document.getElementById('proxy').value = data.proxy || '';
+      document.getElementById('proxy').placeholder = data.proxy_configured ? '当前已配置代理，输入新地址可替换，留空保持不变' : '例如 http://192.168.1.2:7890（留空直连）';
       document.getElementById('channel').value = data.channel || 'stable';
       document.getElementById('mirror').value = data.mirror || 'direct';
-      document.getElementById('pypiIndex').value = data.pypi_index || '';
       initializedForm = true;
     }
 
@@ -1460,6 +1479,7 @@ async function doRetry() {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
         proxy: document.getElementById('proxy').value.trim(),
+        clear_proxy: document.getElementById('clearProxy').checked,
         channel: document.getElementById('channel').value,
         mirror: document.getElementById('mirror').value,
         pypi_index: document.getElementById('pypiIndex').value.trim()
@@ -1486,24 +1506,74 @@ class ReusableHTTPServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
 
+PORTAL_LOGIN_HTML = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hermes Agent 门户登录</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#170d02;color:#fff;font:15px system-ui,-apple-system,"Microsoft YaHei",sans-serif}.card{width:min(360px,calc(100% - 40px));padding:28px;border:1px solid rgba(255,172,2,.3);border-radius:16px;background:#211406;box-sizing:border-box}h1{font-size:20px;margin:0 0 8px}p{color:#bbb;margin:0 0 22px}label{display:block;margin:14px 0 6px}input,button{width:100%;box-sizing:border-box;padding:11px;border-radius:8px;border:1px solid #76531d;background:#170d02;color:white;font:inherit}button{margin-top:18px;background:#ffac02;color:#211406;font-weight:700;cursor:pointer}#error{color:#ff8d78;min-height:1.4em;margin-top:12px}</style></head><body><form class="card" id="login"><h1>Hermes Agent</h1><p>请使用配置的管理员账号和密码继续。</p><label for="username">管理员账号</label><input id="username" autocomplete="username" required><label for="password">管理员密码</label><input id="password" type="password" autocomplete="current-password" required><button>登录</button><div id="error" role="alert"></div></form><script>document.getElementById('login').addEventListener('submit',async e=>{e.preventDefault();const error=document.getElementById('error');try{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:document.getElementById('username').value,password:document.getElementById('password').value})});if(!r.ok)throw new Error('账号或密码错误，或尝试次数过多');location.reload()}catch(err){error.textContent=err.message}})</script></body></html>"""
+
+
 def make_portal_handler(state: PortalState):
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args) -> None:
             return
 
-        def _send_json(self, code: int, payload: dict) -> None:
+        def _send_json(self, code: int, payload: dict, headers: dict[str, str] | None = None) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
+            for key, value in (headers or {}).items():
+                self.send_header(key, value)
             self.end_headers()
             self.wfile.write(body)
+
+        def _read_json(self, limit: int = 16384) -> dict:
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError:
+                return {}
+            if length < 0 or length > limit:
+                return {}
+            try:
+                value = json.loads(self.rfile.read(length).decode("utf-8", errors="replace")) if length else {}
+            except (ValueError, UnicodeError):
+                return {}
+            return value if isinstance(value, dict) else {}
+
+        def _has_portal_session(self) -> bool:
+            cookies = SimpleCookie()
+            try:
+                cookies.load(self.headers.get("Cookie", ""))
+            except Exception:
+                return False
+            morsel = cookies.get("hermes_portal_session")
+            return bool(morsel and portal_auth.valid_session_cookie(morsel.value))
+
+        def _same_origin(self) -> bool:
+            origin = self.headers.get("Origin")
+            if not origin:
+                return False
+            parsed_origin = urllib.parse.urlsplit(origin)
+            host = self.headers.get("Host", "").lower()
+            return parsed_origin.scheme in {"http", "https"} and parsed_origin.netloc.lower() == host
 
         def do_GET(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
             if parsed.path == "/api/status":
+                if not self._has_portal_session():
+                    self._send_json(401, {"error": "authentication required"})
+                    return
                 self._send_json(200, state.snapshot())
+                return
+            if parsed.path != "/":
+                self.send_error(404)
+                return
+            if not self._has_portal_session():
+                body = PORTAL_LOGIN_HTML.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
             body = PORTAL_HTML.encode("utf-8")
             self.send_response(200)
@@ -1515,16 +1585,39 @@ def make_portal_handler(state: PortalState):
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            raw = self.rfile.read(min(length, 16384)) if length > 0 else b"{}"
+            if parsed.path not in {"/api/login", "/api/retry", "/api/skip-update"}:
+                self._send_json(404, {"error": "not found"})
+                return
+            if parsed.path == "/api/login":
+                data = self._read_json(8192)
+                username = str(data.get("username") or "")[:256]
+                password = str(data.get("password") or "")[:4096]
+                client = self.client_address[0]
+                if not portal_auth.authenticate(
+                    username, password, current_settings()["HERMES_USERNAME"], PENDING_PASS_FILE, HERMES_HOME / "config.yaml", client
+                ):
+                    self._send_json(401, {"error": "invalid credentials"})
+                    return
+                cookie = portal_auth.make_session_cookie()
+                self._send_json(200, {"ok": True}, {"Set-Cookie": f"hermes_portal_session={cookie}; Path=/; HttpOnly; SameSite=Strict; Max-Age=900"})
+                return
+            if not self._has_portal_session():
+                self._send_json(401, {"error": "authentication required"})
+                return
+            if not self._same_origin() or self.headers.get("Sec-Fetch-Site", "same-origin") in {"cross-site", "same-site"}:
+                self._send_json(403, {"error": "same-origin request required"})
+                return
+            data = self._read_json()
             if parsed.path == "/api/retry":
-                try:
-                    data = json.loads(raw.decode("utf-8", errors="replace"))
-                except ValueError:
-                    data = {}
                 cfg = current_settings()
-                if "proxy" in data:
-                    cfg["HERMES_PROXY"] = str(data.get("proxy") or "").strip()
+                proxy = str(data.get("proxy") or "").strip()
+                if data.get("clear_proxy"):
+                    cfg["HERMES_PROXY"] = ""
+                if proxy:
+                    if len(proxy) > 2048 or urllib.parse.urlsplit(proxy).scheme not in {"http", "https"}:
+                        self._send_json(400, {"error": "proxy must be an HTTP(S) URL up to 2048 characters"})
+                        return
+                    cfg["HERMES_PROXY"] = proxy
                 if data.get("channel") in ("stable", "main"):
                     cfg["HERMES_CHANNEL"] = data["channel"]
                 if data.get("mirror") in ("direct", "huawei", "aliyun", "tencent", "custom"):
@@ -1534,7 +1627,10 @@ def make_portal_handler(state: PortalState):
                     if custom_index and (not custom_index.startswith("https://") or len(custom_index) > 2048):
                         self._send_json(400, {"error": "PyPI 镜像必须是 HTTPS 地址且不超过 2048 字符"})
                         return
-                    cfg["HERMES_PYPI_INDEX"] = custom_index
+                    if custom_index:
+                        cfg["HERMES_PYPI_INDEX"] = custom_index
+                    elif cfg["HERMES_MIRROR"] != "custom":
+                        cfg["HERMES_PYPI_INDEX"] = ""
                 save_env_file(CONFIG_ENV, cfg)
                 with state.lock:
                     state.status = "running"
@@ -1621,9 +1717,22 @@ def handle_signal(signum: int, _frame) -> None:
         proc = _CHILD_PROC
     if proc is not None and proc.poll() is None:
         try:
-            proc.terminate()
+            os.killpg(proc.pid, signal.SIGTERM)
         except OSError:
-            pass
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
 
 
 def wait_for_update_lock_clear(max_wait_sec: int = 180) -> None:
