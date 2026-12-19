@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/NousResearch/hermes-agent/releases"><img src="https://img.shields.io/badge/上游-Hermes%20Agent-171717?logo=github" alt="上游 Hermes Agent"></a>
-  <a href="https://github.com/huidegit2/Hermes-Agent-fnOS/releases"><img src="https://img.shields.io/github/v/release/huidegit2/Hermes-Agent-fnOS?label=fnOS%20Release" alt="最新发布"></a>
+  <a href="https://github.com/huidegit2/Hermes-Agent-fnOS/releases"><img src="https://img.shields.io/github/v/release/huidegit2/Hermes-Agent-fnOS.svg?label=fnOS%20Release&amp;display_name=tag&amp;cacheSeconds=300" alt="fnOS Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2ea44f.svg" alt="MIT 许可"></a>
   <img src="https://img.shields.io/badge/fnOS-原生应用-1677ff" alt="fnOS 原生应用">
 </p>
