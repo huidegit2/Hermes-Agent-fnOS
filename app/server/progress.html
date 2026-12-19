@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="zh-CN" translate="no">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hermes Agent · 正在准备运行环境</title>
+<style>/* fnOS theme */</style>
+</head>
+<body>
+<main class="progress">
+  <div class="brand">Hermes Agent</div>
+  <section class="card">
+    <div class="top-row">
+      <h1 id="title">正在准备运行环境</h1>
+      <span id="badge" class="badge" role="status">初始化中</span>
+    </div>
+    <div class="phase-row">
+      <span id="phase">正在连接引导服务…</span>
+      <span id="elapsed"></span>
+    </div>
+    <ol id="steps" class="steps" aria-label="任务进度"></ol>
+    <div id="errbox" class="errbox" role="alert" hidden></div>
+    <div class="log-bar">
+      <strong>运行日志</strong>
+      <div class="actions">
+        <button class="ghost-btn" id="copy">复制日志</button>
+        <button class="ghost-btn" id="toggle" aria-controls="logs" aria-expanded="true">收起日志</button>
+      </div>
+    </div>
+    <pre id="logs" tabindex="0">等待日志输出…</pre>
+    <form class="controls" id="controls" method="post" hidden>
+      <div class="field">
+        <label for="proxy">HTTP / HTTPS 代理</label>
+        <input id="proxy" type="url" maxlength="2048" placeholder="留空直连" autocomplete="off">
+        <label class="check" id="clearLabel" hidden><input id="clearProxy" type="checkbox">清除已保存的代理</label>
+      </div>
+      <label class="field">上游更新通道
+        <select id="channel">
+          <option value="stable">stable（稳定版）</option>
+          <option value="main">main（开发分支）</option>
+        </select>
+      </label>
+      <label class="field">下载加速源
+        <select id="mirror">
+          <option value="direct">直连官方源</option>
+          <option value="huawei">华为云 PyPI</option>
+          <option value="aliyun">阿里云 PyPI</option>
+          <option value="tencent">腾讯云 PyPI</option>
+          <option value="custom">自定义镜像</option>
+        </select>
+      </label>
+      <label class="field" id="customLabel" hidden>自定义 PyPI simple 地址
+        <input id="pypiIndex" type="url" maxlength="2048" placeholder="https://example.com/simple/" autocomplete="off">
+      </label>
+      <div class="actions">
+        <button type="submit" id="retryBtn">保存并重试</button>
+        <button type="button" class="secondary" id="skipBtn" hidden>跳过更新，启动旧版</button>
+      </div>
+      <div class="form-error" id="feedback" role="alert"></div>
+    </form>
+  </section>
+  <footer id="hint">完成后会自动打开 Hermes 工作台登录页。</footer>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const logs = byId('logs');
+const controls = byId('controls');
+let configured = false;
+let previousSteps = '';
+let savedIndex = false;
+
+function showMirror() {
+  const custom = byId('mirror').value === 'custom';
+  byId('customLabel').hidden = !custom;
+  byId('pypiIndex').disabled = !custom;
+  byId('pypiIndex').required = custom && !savedIndex;
+}
+byId('mirror').onchange = showMirror;
+byId('clearProxy').onchange = () => { byId('proxy').disabled = byId('clearProxy').checked; };
+
+function renderSteps(data) {
+  const key = JSON.stringify([data.steps, data.step_index, data.status]);
+  if (key === previousSteps) return;
+  previousSteps = key;
+  byId('steps').replaceChildren(...data.steps.map((label, i) => {
+    const item = document.createElement('li');
+    const number = document.createElement('span');
+    const done = data.status === 'handing_off' || i < data.step_index;
+    const current = !done && i === data.step_index;
+    const failed = current && data.status === 'error';
+    item.className = 'step ' + (done ? 'done' : failed ? 'failed' : current ? 'active' : '');
+    if (current) item.setAttribute('aria-current', 'step');
+    number.className = 'idx';
+    number.textContent = done ? '✓' : failed ? '!' : String(i + 1).padStart(2, '0');
+    item.append(number, label);
+    return item;
+  }));
+}
+
+function render(data) {
+  const failed = data.status === 'error';
+  const ready = data.status === 'handing_off';
+  const title = {seed: '离线部署', bootstrap: '下载与初始化', update: '更新 Hermes Agent'};
+  byId('title').textContent = title[data.mode] || '准备运行环境';
+  byId('phase').textContent = data.phase;
+  const seconds = data.elapsed_sec;
+  byId('elapsed').textContent = '已用时 ' + [Math.floor(seconds / 60), seconds % 60].map(v => String(v).padStart(2, '0')).join(':');
+  byId('badge').textContent = failed ? '需要处理' : ready ? '已就绪' : '进行中';
+  byId('badge').className = 'badge' + (failed ? ' err' : ready ? ' ok' : '');
+  renderSteps(data);
+  const text = data.logs.join('\n') || '等待日志输出…';
+  if (logs.textContent !== text) {
+    const follow = logs.scrollHeight - logs.scrollTop - logs.clientHeight < 48;
+    logs.textContent = text;
+    if (follow) logs.scrollTop = logs.scrollHeight;
+  }
+  byId('errbox').hidden = !failed;
+  byId('errbox').textContent = failed ? data.error || '执行失败' : '';
+  controls.hidden = !failed;
+  byId('skipBtn').hidden = !data.can_skip_update;
+  byId('hint').textContent = failed ? '检查网络和下载源后重试。PyPI 镜像只加速 Python 依赖下载。' : '完成后会自动打开 Hermes 工作台登录页。';
+  if (failed && !configured) {
+    byId('proxy').placeholder = data.proxy_configured ? '留空沿用已保存的代理' : '例如 http://192.168.1.2:7890';
+    byId('clearLabel').hidden = !data.proxy_configured;
+    byId('channel').value = data.channel;
+    byId('mirror').value = data.mirror;
+    savedIndex = data.has_custom_pypi_index;
+    byId('pypiIndex').placeholder = savedIndex ? '留空沿用已保存的地址' : 'https://example.com/simple/';
+    showMirror();
+    configured = true;
+  }
+}
+
+async function poll() {
+  try {
+    const res = await fetch('/api/status', {cache: 'no-store'});
+    if (res.status === 401 || res.redirected || res.status === 404) return location.reload();
+    if (!res.ok) throw new Error();
+    if (res.headers.get('Content-Type')?.includes('text/html')) return location.reload();
+    const data = await res.json();
+    render(data);
+    if (data.status === 'handing_off') return waitForGateway();
+  } catch {
+    byId('badge').textContent = '正在重新连接';
+  }
+  setTimeout(poll, 1200);
+}
+
+// The Gateway can take several seconds to bind the port on low-memory devices.
+async function waitForGateway() {
+  try {
+    const res = await fetch('/', {cache: 'no-store'});
+    if (res.ok && !(await res.text()).includes('class="progress"')) return location.reload();
+  } catch { /* the port is changing hands */ }
+  setTimeout(waitForGateway, 1500);
+}
+
+byId('toggle').onclick = event => {
+  logs.hidden = !logs.hidden;
+  event.currentTarget.textContent = logs.hidden ? '展开日志' : '收起日志';
+  event.currentTarget.setAttribute('aria-expanded', String(!logs.hidden));
+  if (!logs.hidden) logs.scrollTop = logs.scrollHeight;
+};
+byId('copy').onclick = async event => {
+  const button = event.currentTarget;
+  try {
+    await navigator.clipboard.writeText(logs.textContent);
+    button.textContent = '已复制';
+  } catch {
+    if (logs.hidden) byId('toggle').click();
+    window.getSelection().selectAllChildren(logs);
+    button.textContent = '已选中，请手动复制';
+  }
+  setTimeout(() => { button.textContent = '复制日志'; }, 2200);
+};
+
+async function submitAction(url, body) {
+  byId('feedback').textContent = '';
+  byId('retryBtn').disabled = byId('skipBtn').disabled = true;
+  try {
+    const res = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    if (res.status === 401) return location.reload();
+    if (!res.ok) {
+      byId('feedback').textContent = (await res.json()).error || '请求失败，请重试。';
+      return;
+    }
+    controls.reset();
+    byId('proxy').disabled = false;
+    controls.hidden = true;
+    configured = false;
+  } catch {
+    byId('feedback').textContent = '无法连接服务，请稍后重试。';
+  } finally {
+    byId('retryBtn').disabled = byId('skipBtn').disabled = false;
+  }
+}
+controls.onsubmit = event => {
+  event.preventDefault();
+  submitAction('/api/retry', {
+    proxy: byId('clearProxy').checked ? '' : byId('proxy').value.trim(),
+    clear_proxy: byId('clearProxy').checked,
+    channel: byId('channel').value,
+    mirror: byId('mirror').value,
+    pypi_index: byId('pypiIndex').disabled ? '' : byId('pypiIndex').value.trim()
+  });
+};
+byId('skipBtn').onclick = () => submitAction('/api/skip-update', {});
+poll();
+</script>
+</body>
+</html>

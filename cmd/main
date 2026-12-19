@@ -12,11 +12,6 @@ CHILD_PID_FILE="$VAR_DIR/gateway-child.pid"
 PORTAL_ACTIVE_FILE="$VAR_DIR/.portal_active"
 LOG_FILE="$VAR_DIR/hermes-fnos.log"
 
-mkdir -p "$VAR_DIR" "$VAR_DIR/home" "$VAR_DIR/userhome" "$VAR_DIR/cache" "$VAR_DIR/tmp" 2>/dev/null || true
-if [ -n "$DATA_SHARE_FIRST" ]; then
-    mkdir -p "$DATA_SHARE_FIRST" 2>/dev/null || true
-fi
-
 fail_with_reason() {
     local msg="$1"
     echo "[hermes-fnos] $msg" >> "$LOG_FILE" 2>/dev/null || true
@@ -29,7 +24,7 @@ fail_with_reason() {
 
 pid_alive() {
     local pid="$1"
-    [ -n "$pid" ] || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != 1 ]] || return 1
     kill -0 "$pid" 2>/dev/null || return 1
     if [ -r "/proc/$pid/stat" ]; then
         local st
@@ -51,6 +46,10 @@ is_running() {
 }
 
 start_app() {
+    mkdir -p "$VAR_DIR" "$VAR_DIR/home" "$VAR_DIR/userhome" "$VAR_DIR/cache" "$VAR_DIR/tmp" || fail_with_reason "无法创建应用数据目录"
+    if [ -n "$DATA_SHARE_FIRST" ]; then
+        mkdir -p "$DATA_SHARE_FIRST" 2>/dev/null || true
+    fi
     if is_running; then
         echo "Hermes Agent is already running (PID: $(cat "$PID_FILE" 2>/dev/null))"
         return 0
@@ -101,15 +100,19 @@ stop_app() {
     if [ -f "$PID_FILE" ]; then
         local pid
         pid=$(cat "$PID_FILE" 2>/dev/null)
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        if pid_alive "$pid"; then
             kill "$pid" 2>/dev/null || true
             local count=0
-            while kill -0 "$pid" 2>/dev/null && [ "$count" -lt 12 ]; do
+            while pid_alive "$pid" && [ "$count" -lt 12 ]; do
                 sleep 1
                 count=$((count + 1))
             done
-            if kill -0 "$pid" 2>/dev/null; then
+            if pid_alive "$pid"; then
                 kill -9 "$pid" 2>/dev/null || true
+                sleep 1
+                if pid_alive "$pid"; then
+                    fail_with_reason "Hermes 进程尚未停止，已中止清理"
+                fi
             fi
             echo "Hermes Agent stopped (PID: $pid)"
         fi
@@ -118,10 +121,16 @@ stop_app() {
     if [ -f "$CHILD_PID_FILE" ]; then
         local cpid
         cpid=$(cat "$CHILD_PID_FILE" 2>/dev/null)
-        if [ -n "$cpid" ] && kill -0 "$cpid" 2>/dev/null; then
+        if pid_alive "$cpid"; then
             kill -TERM -- "-$cpid" 2>/dev/null || kill -TERM "$cpid" 2>/dev/null || true
             sleep 1
             kill -KILL -- "-$cpid" 2>/dev/null || kill -KILL "$cpid" 2>/dev/null || true
+            if pid_alive "$cpid"; then
+                sleep 1
+                if pid_alive "$cpid"; then
+                    fail_with_reason "Gateway 尚未停止，已中止清理"
+                fi
+            fi
         fi
         rm -f "$CHILD_PID_FILE" 2>/dev/null || true
     fi

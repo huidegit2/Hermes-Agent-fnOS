@@ -51,7 +51,10 @@ echo "==> [1/6] 校验图标与打包必需文件 (mode=${MODE}, arch=${OUT_SUFF
 for icon in ICON.PNG ICON_256.PNG app/ui/images/icon_64.png app/ui/images/icon_256.png; do
     [ -f "$icon" ] || { echo "缺少必需图标: $icon" >&2; exit 1; }
 done
-for required in manifest config/privilege config/resource app/ui/config app/server/supervisor.py app/scripts/install.sh app/scripts/watchdog.sh app/runtime/lowmem/sitecustomize.py cmd/main wizard/install wizard/config; do
+for required in manifest config/privilege config/resource app/ui/config \
+    app/server/{supervisor,portal_auth,portal_theme,uninstall}.py \
+    app/server/{login.html,progress.html,portal.css} app/scripts/{install,watchdog}.sh \
+    app/runtime/lowmem/sitecustomize.py cmd/main cmd/uninstall_init wizard/{install,config,uninstall}; do
     [ -e "$required" ] || { echo "缺少打包必需项: $required" >&2; exit 1; }
 done
 
@@ -127,6 +130,7 @@ STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
 cp -a manifest ICON.PNG ICON_256.PNG app cmd config wizard "$STAGE_DIR/"
+find "$STAGE_DIR/app" -type d -name __pycache__ -prune -exec rm -rf -- {} +
 [ -f UPSTREAM_LICENSE ] && cp -a UPSTREAM_LICENSE "$STAGE_DIR/app/UPSTREAM_LICENSE"
 
 # Ensure pure LF endings on all text scripts & configs inside staging
@@ -139,8 +143,7 @@ targets = [
     root / "config" / "privilege",
     root / "config" / "resource",
     root / "app" / "ui" / "config",
-    root / "app" / "server" / "supervisor.py",
-    root / "app" / "server" / "portal_auth.py",
+    *(root / "app" / "server").glob("*"),
     root / "app" / "scripts" / "install.sh",
     root / "app" / "scripts" / "watchdog.sh",
     root / "app" / "runtime" / "lowmem" / "sitecustomize.py",

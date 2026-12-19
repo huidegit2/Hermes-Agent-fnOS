@@ -8,6 +8,8 @@ PATTERNS = [
     "scripts/*.sh",
     "tests/*.py",
     "app/server/*.py",
+    "app/server/*.html",
+    "app/server/*.css",
     "app/scripts/*.sh",
     "app/runtime/lowmem/*.py",
     "cmd/*",

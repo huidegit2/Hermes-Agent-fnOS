@@ -1,1 +1,31 @@
-[]
+[
+  {
+    "stepTitle": "卸载 Hermes Agent",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "默认保留两类数据，重装后可继续使用。要清空全部 Hermes 数据，请在下方两项都选择删除。删除后无法恢复，请先备份。"
+      },
+      {
+        "type": "radio",
+        "field": "hermes_uninstall_private",
+        "label": "应用私有数据",
+        "initValue": "keep",
+        "options": [
+          { "label": "保留应用数据", "value": "keep" },
+          { "label": "删除配置、密钥、对话、记忆、技能、运行环境、缓存和日志", "value": "delete" }
+        ]
+      },
+      {
+        "type": "radio",
+        "field": "hermes_uninstall_workspace",
+        "label": "共享工作区 hermes/workspace",
+        "initValue": "keep",
+        "options": [
+          { "label": "保留工作区文件", "value": "keep" },
+          { "label": "删除工作区内的所有文件，包括手动放入的文件", "value": "delete" }
+        ]
+      }
+    ]
+  }
+]

@@ -5,8 +5,8 @@ Runs exclusively on the host's built-in Python 3 standard library.
 - Normal boot: syncs wizard settings (port/auth/proxy/workspace) and runs
   `hermes gateway run --replace` serving the official Hermes Desktop Webapp.
 - First boot (Full .tar.xz/.tar.gz seed or Slim online bootstrap + bundled
-  static dist-webapp) or triggered `hermes update`: serves an official
-  Hermes-styled (@nous-research/ui) live-progress portal on the app port until
+  static dist-webapp) or triggered `hermes update`: serves a lightweight
+  Hermes-styled live-progress portal on the app port until
   Hermes is ready, then hands off the port cleanly to `hermes gateway run`.
 """
 
@@ -36,6 +36,7 @@ SERVER_DIR = Path(__file__).resolve().parent
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 import portal_auth
+import portal_theme
 VAR_DIR = Path(os.environ.get("TRIM_PKGVAR") or "/tmp/hermes-agent-fnos")
 HOME_DIR = VAR_DIR / "userhome"
 HERMES_HOME = VAR_DIR / "home"
@@ -715,6 +716,25 @@ def extract_full_seed(env: dict[str, str], settings: dict[str, str], state: Port
     state.emit("离线预装环境部署并自检通过！")
 
 
+def preserve_stale_install(emit) -> None:
+    """Keep fnOS recovery independent of the unmodified upstream installer."""
+    if INSTALL_DIR != VAR_DIR / "hermes-agent" or INSTALL_DIR.is_symlink():
+        raise RuntimeError("安装目录不在应用数据目录内或为符号链接，请手动检查。")
+    if not INSTALL_DIR.exists():
+        return
+    if not INSTALL_DIR.is_dir() or INSTALL_DIR.is_mount():
+        raise RuntimeError("安装路径不是普通目录，请手动检查。")
+    # Leave valid checkouts and interrupted Git clones to the upstream repair logic.
+    git_dir = INSTALL_DIR / ".git"
+    if git_dir.exists() or git_dir.is_symlink():
+        return
+    backup = VAR_DIR / f"hermes-agent.broken-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    if backup.exists() or backup.is_symlink():
+        raise RuntimeError(f"备份路径已存在，未移动安装目录：{backup}")
+    INSTALL_DIR.rename(backup)
+    emit(f"已将旧的非 Git 安装目录保存在 {backup}，准备重新下载。")
+
+
 def run_online_bootstrap(env: dict[str, str], settings: dict[str, str], state: PortalState) -> None:
     # Fast resume: if hermes CLI genuinely runs and only dist-webapp was missing,
     # unpack our bundled static dist-webapp immediately without re-running install.sh!
@@ -732,6 +752,7 @@ def run_online_bootstrap(env: dict[str, str], settings: dict[str, str], state: P
         raise RuntimeError("宿主机未检测到 curl 命令，无法下载依赖。")
 
     state.set_step(0, "正在校验内置 uv 并从上游拉取 Hermes Agent 源码...")
+    preserve_stale_install(state.emit)
     stage_bundled_uv(state.emit)
     preseed_declined_packages(state.emit)
     channel = settings.get("HERMES_CHANNEL", "stable")
@@ -849,12 +870,8 @@ def find_venv_python() -> Path | None:
     return None
 
 
-def install_lowmem_venv_hook(emit) -> None:
-    """Install a non-invasive .pth hook in the venv site-packages so `python3 -I` still loads
-    periodic gc.collect() + malloc_trim(0) when HERMES_FNOS_LOWMEM=1 without touching git files."""
-    src_mod = LOWMEM_PYTHONPATH / "sitecustomize.py"
-    if not src_mod.is_file():
-        return
+def install_venv_hooks(emit) -> None:
+    """The isolated Gateway interpreter ignores PYTHONPATH but reads venv .pth files."""
     venv_py = find_venv_python()
     if venv_py is None:
         return
@@ -863,17 +880,20 @@ def install_lowmem_venv_hook(emit) -> None:
         if not sp.is_dir():
             continue
         try:
-            dst_mod = sp / "_hermes_fnos_lowmem.py"
-            dst_pth = sp / "_hermes_fnos_lowmem.pth"
-            src_bytes = src_mod.read_bytes()
-            if not dst_mod.is_file() or dst_mod.read_bytes() != src_bytes:
-                dst_mod.write_bytes(src_bytes)
-            pth_content = "import _hermes_fnos_lowmem\n"
-            if not dst_pth.is_file() or dst_pth.read_text(encoding="utf-8", errors="replace") != pth_content:
-                dst_pth.write_text(pth_content, encoding="utf-8")
+            hooks = (
+                ("_hermes_fnos_lowmem", LOWMEM_PYTHONPATH / "sitecustomize.py", ""),
+                ("_hermes_fnos_theme", SERVER_DIR / "portal_theme.py", "; _hermes_fnos_theme.install_gateway_theme()"),
+            )
+            for name, source, call in hooks:
+                for dest, content in (
+                    (sp / f"{name}.py", source.read_bytes()),
+                    (sp / f"{name}.pth", f"import {name}{call}\n".encode()),
+                ):
+                    if not dest.is_file() or dest.read_bytes() != content:
+                        dest.write_bytes(content)
             return
         except OSError as exc:
-            emit(f"提示：跳过低内存 venv 钩子 ({exc})")
+            emit(f"提示：无法安装 fnOS 运行环境扩展 ({exc})")
             return
 
 
@@ -883,7 +903,7 @@ def finalize_configuration(env: dict[str, str], settings: dict[str, str], emit) 
     if active_dist is not None:
         env["HERMES_WEBAPP_DIST"] = str(active_dist)
     ensure_workspace_link(emit)
-    install_lowmem_venv_hook(emit)
+    install_venv_hooks(emit)
     patch_webapp_config(env, settings, emit)
     apply_pending_password(env, settings, emit)
     if not has_configured_auth():
@@ -893,23 +913,23 @@ def finalize_configuration(env: dict[str, str], settings: dict[str, str], emit) 
 STEPS_BY_MODE = {
     "seed": [
         "解压离线预装包",
-        "适配本机路径与虚拟环境",
+        "适配本机环境",
         "初始化数据目录",
-        "配置 Webapp 与安全鉴权",
+        "配置工作台登录",
         "启动官方工作台",
     ],
     "bootstrap": [
-        "准备 uv 与上游源码",
-        "安装 Python 3.14 与依赖",
-        "同步 Skills 与默认插件",
-        "装配预编译 Webapp 与鉴权",
+        "下载源码与工具",
+        "安装 Python 依赖",
+        "同步技能与插件",
+        "配置工作台登录",
         "启动官方工作台",
     ],
     "update": [
         "检查当前实例状态",
-        "执行官方 hermes update",
+        "下载并安装更新",
         "迁移配置与内置技能",
-        "同步 Webapp 与安全鉴权",
+        "同步工作台配置",
         "重启官方工作台",
     ],
 }
@@ -976,537 +996,23 @@ class PortalState:
                 "has_custom_pypi_index": settings.get("HERMES_MIRROR") == "custom" and bool(settings.get("HERMES_PYPI_INDEX", "")),
                 "channel": settings["HERMES_CHANNEL"],
                 "port": settings["HERMES_PORT"],
-                "can_skip_update": self.mode == "update" and is_hermes_installed(),
+                "can_skip_update": self.mode == "update" and self.status == "error" and is_hermes_installed(),
                 "has_seed": find_full_seed_archive() is not None,
             }
 
 
-# Styled 1:1 after Hermes Agent's official @nous-research/ui login surface (hermes_cli/dashboard_auth/login_page.py)
-PORTAL_HTML = """<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Hermes Agent — 正在准备运行环境</title>
-<style>
-  :root {
-    --background-base: #170d02;
-    --background: #170d02;
-    --midground: #ffac02;
-    --foreground: #ffffff;
-    --muted: rgba(255, 255, 255, 0.62);
-    --hairline: rgba(255, 172, 2, 0.18);
-    --hairline-strong: rgba(255, 172, 2, 0.38);
-    --err: #ff6b57;
-    --ok: #6ee7b7;
-  }
+def portal_page(name: str) -> str:
+    html = (SERVER_DIR / name).read_text(encoding="utf-8")
+    return html.replace("/* fnOS theme */", portal_theme.stylesheet(SERVER_DIR.parent))
 
-  *, *::before, *::after { box-sizing: border-box; }
 
-  html, body {
-    margin: 0;
-    padding: 0;
-    min-height: 100%;
-    background: var(--background-base);
-    color: var(--foreground);
-    font-family: "Mona Sans", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, "Segoe UI", sans-serif;
-    font-size: 14px;
-    line-height: 1.55;
-    -webkit-font-smoothing: antialiased;
-  }
-
-  /* Official Hermes @nous-research/ui subtle dot-grid + warm amber top glow */
-  body {
-    background-image:
-      radial-gradient(ellipse at top, rgba(255, 172, 2, 0.08) 0%, transparent 55%),
-      repeating-conic-gradient(rgba(255, 172, 2, 0.04) 0% 25%, transparent 0% 50%);
-    background-size: auto, 3px 3px;
-    background-attachment: fixed;
-    display: grid;
-    place-items: center;
-    padding: clamp(1.25rem, 4vh, 3.5rem) 1rem;
-  }
-
-  main {
-    width: 100%;
-    max-width: 780px;
-    animation: slide-up 0.45s ease-out both;
-  }
-
-  @keyframes slide-up {
-    from { opacity: 0; transform: translateY(6px); }
-    to   { opacity: 1; transform: translateY(0); }
-  }
-
-  .brand {
-    text-align: center;
-    margin-bottom: 1.4rem;
-    font-family: "Oswald", "DIN Alternate", "Arial Narrow", system-ui, sans-serif;
-    font-weight: 600;
-    font-size: 1.05rem;
-    letter-spacing: 0.32em;
-    text-transform: uppercase;
-    color: var(--midground);
-  }
-  .brand .dot {
-    display: inline-block;
-    width: 6px;
-    height: 6px;
-    background: var(--midground);
-    margin: 0 0.55em 0.18em;
-    vertical-align: middle;
-    border-radius: 1px;
-  }
-
-  .card {
-    position: relative;
-    padding: 1.85rem 1.85rem 1.65rem;
-    background: rgba(255, 255, 255, 0.02);
-    border: 1px solid var(--hairline);
-    box-shadow:
-      inset 1px 1px 0 0 rgba(255, 255, 255, 0.05),
-      inset -1px -1px 0 0 rgba(0, 0, 0, 0.45),
-      0 24px 60px -20px rgba(0, 0, 0, 0.65);
-  }
-
-  .top-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-    margin-bottom: 0.5rem;
-  }
-
-  h1 {
-    margin: 0;
-    font-family: "Oswald", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
-    font-weight: 600;
-    font-size: 1.45rem;
-    letter-spacing: 0.04em;
-    color: var(--foreground);
-  }
-
-  .badge {
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    padding: 3px 10px;
-    border: 1px solid var(--hairline-strong);
-    color: var(--midground);
-    background: rgba(255, 172, 2, 0.08);
-  }
-  .badge.err {
-    border-color: rgba(255, 107, 87, 0.5);
-    color: var(--err);
-    background: rgba(255, 107, 87, 0.1);
-  }
-  .badge.ok {
-    border-color: rgba(110, 231, 183, 0.45);
-    color: var(--ok);
-    background: rgba(110, 231, 183, 0.1);
-  }
-
-  .subtitle {
-    margin: 0 0 1.25rem;
-    color: var(--muted);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-    font-size: 13.5px;
-  }
-  .phase-wrap { display: flex; align-items: center; gap: 10px; }
-  .elapsed { font-variant-numeric: tabular-nums; font-size: 12px; color: rgba(255, 172, 2, 0.72); }
-
-  .spinner {
-    width: 13px;
-    height: 13px;
-    border: 2px solid rgba(255, 172, 2, 0.25);
-    border-top-color: var(--midground);
-    border-radius: 50%;
-    animation: spin 0.85s linear infinite;
-    flex: none;
-  }
-  @keyframes spin { to { transform: rotate(360deg); } }
-
-  /* 5-step horizontal editorial stepper */
-  .steps {
-    display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 8px;
-    margin-bottom: 1.25rem;
-  }
-  @media (max-width: 640px) {
-    .steps { grid-template-columns: 1fr; gap: 6px; }
-  }
-  .step {
-    padding: 8px 10px;
-    border: 1px solid rgba(255, 172, 2, 0.14);
-    background: rgba(0, 0, 0, 0.22);
-    font-size: 12px;
-    color: rgba(255, 255, 255, 0.45);
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    transition: border-color .2s, color .2s, background .2s;
-  }
-  .step .idx {
-    width: 18px;
-    height: 18px;
-    flex: none;
-    display: grid;
-    place-items: center;
-    font-size: 11px;
-    font-weight: 700;
-    border: 1px solid rgba(255, 172, 2, 0.25);
-    color: rgba(255, 172, 2, 0.65);
-  }
-  .step.done {
-    border-color: rgba(255, 172, 2, 0.35);
-    color: rgba(255, 255, 255, 0.86);
-  }
-  .step.done .idx {
-    background: rgba(255, 172, 2, 0.18);
-    border-color: var(--midground);
-    color: var(--midground);
-  }
-  .step.active {
-    border-color: var(--midground);
-    background: rgba(255, 172, 2, 0.09);
-    color: #fff;
-  }
-  .step.active .idx {
-    background: var(--midground);
-    border-color: var(--midground);
-    color: #170d02;
-  }
-  .step.failed {
-    border-color: rgba(255, 107, 87, 0.6);
-    background: rgba(255, 107, 87, 0.08);
-    color: #ffd5cf;
-  }
-  .step.failed .idx {
-    background: var(--err);
-    border-color: var(--err);
-    color: #170d02;
-  }
-
-  .errbox {
-    display: none;
-    margin: 0 0 1rem;
-    padding: 11px 14px;
-    border: 1px solid rgba(255, 107, 87, 0.45);
-    background: rgba(255, 107, 87, 0.09);
-    color: #ffd5cf;
-    font-size: 13px;
-  }
-
-  .log-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 6px;
-    font-size: 12px;
-    color: var(--muted);
-  }
-  .log-actions { display: flex; gap: 8px; }
-  .ghost-btn {
-    background: transparent;
-    border: 1px solid var(--hairline);
-    color: rgba(255, 255, 255, 0.78);
-    padding: 3px 10px;
-    font-size: 11.5px;
-    cursor: pointer;
-    letter-spacing: 0.04em;
-  }
-  .ghost-btn:hover { border-color: var(--hairline-strong); color: var(--midground); }
-
-  pre {
-    margin: 0;
-    height: 290px;
-    overflow: auto;
-    background: #0d0701;
-    border: 1px solid var(--hairline);
-    padding: 12px 14px;
-    font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    color: rgba(255, 241, 214, 0.86);
-    white-space: pre-wrap;
-    word-break: break-all;
-  }
-  pre.collapsed { display: none; }
-
-  .controls {
-    display: none;
-    margin-top: 1.25rem;
-    padding-top: 1.15rem;
-    border-top: 1px solid var(--hairline);
-    gap: 10px;
-    flex-wrap: wrap;
-    align-items: end;
-  }
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    flex: 1;
-    min-width: 200px;
-  }
-  label {
-    font-size: 11.5px;
-    letter-spacing: 0.06em;
-    color: rgba(255, 172, 2, 0.82);
-  }
-  input, select {
-    height: 38px;
-    padding: 0 11px;
-    border: 1px solid var(--hairline-strong);
-    background: #0d0701;
-    color: var(--foreground);
-    font: inherit;
-    outline: none;
-  }
-  input:focus, select:focus { border-color: var(--midground); }
-
-  .btn {
-    height: 38px;
-    padding: 0 18px;
-    border: 1px solid var(--midground);
-    background: var(--midground);
-    color: #170d02;
-    font-weight: 700;
-    font-size: 13px;
-    letter-spacing: 0.06em;
-    cursor: pointer;
-    box-shadow: inset -1px -1px 0 rgba(0,0,0,.35), inset 1px 1px 0 rgba(255,255,255,.35);
-  }
-  .btn:hover { filter: brightness(1.06); }
-  .btn.sec {
-    background: transparent;
-    color: var(--foreground);
-    border-color: var(--hairline-strong);
-    box-shadow: none;
-  }
-  .btn.sec:hover { border-color: var(--midground); color: var(--midground); }
-  .btn:disabled { opacity: .5; cursor: not-allowed; }
-
-  .foot {
-    margin-top: 1rem;
-    text-align: center;
-    font-size: 12px;
-    color: rgba(255, 255, 255, 0.4);
-  }
-</style>
-</head>
-<body>
-<main>
-  <div class="brand">HERMES<span class="dot"></span>AGENT</div>
-  <div class="card">
-    <div class="top-row">
-      <h1 id="title">正在准备原生运行环境</h1>
-      <span id="badge" class="badge">初始化中</span>
-    </div>
-    <div class="subtitle">
-      <div class="phase-wrap">
-        <span id="spin" class="spinner"></span>
-        <span id="phase">正在连接引导服务...</span>
-      </div>
-      <span id="elapsed" class="elapsed">00:00</span>
-    </div>
-
-    <div id="steps" class="steps"></div>
-    <div id="errbox" class="errbox"></div>
-
-    <div class="log-bar">
-      <span>实时运行日志</span>
-      <div class="log-actions">
-        <button class="ghost-btn" onclick="copyLogs(this)">复制日志</button>
-        <button class="ghost-btn" onclick="toggleLogs(this)">收起日志</button>
-      </div>
-    </div>
-    <pre id="logs">等待日志输出...</pre>
-
-    <div id="controls" class="controls">
-      <div class="field">
-        <label for="proxy">HTTP / HTTPS 代理（国内网络拉取上游建议填写）</label>
-        <input id="proxy" placeholder="例如 http://192.168.1.2:7890（留空直连）">
-        <label style="display:flex;align-items:center;gap:8px;margin-top:8px"><input id="clearProxy" type="checkbox" style="width:auto">清除当前已保存代理</label>
-      </div>
-      <div class="field" style="max-width:190px">
-        <label for="mirror">下载加速源</label>
-        <select id="mirror">
-          <option value="direct">直连官方源</option>
-          <option value="huawei">华为云 PyPI</option>
-          <option value="aliyun">阿里云 PyPI</option>
-          <option value="tencent">腾讯云 PyPI</option>
-          <option value="custom">自定义镜像</option>
-        </select>
-      </div>
-      <div class="field">
-        <label for="pypiIndex">自定义 PyPI simple 地址（可选）</label>
-        <input id="pypiIndex" placeholder="https://mirrors.aliyun.com/pypi/simple/">
-      </div>
-      <div class="field" style="max-width:170px">
-        <label for="channel">上游更新通道</label>
-        <select id="channel">
-          <option value="stable">stable（稳定版）</option>
-          <option value="main">main（开发分支）</option>
-        </select>
-      </div>
-      <button id="retryBtn" class="btn" onclick="doRetry()">保存并重试</button>
-      <button id="skipBtn" class="btn sec" style="display:none" onclick="doSkip()">跳过更新启动旧版</button>
-    </div>
-  </div>
-  <div class="foot">飞牛 fnOS 原生应用 · 独立 Python 3.14 沙箱 · 完成后将自动跳转至 Hermes 官方登录页</div>
-</main>
-<script>
-let initializedForm = false;
-let handoffStarted = false;
-
-function fmtTime(sec) {
-  const m = String(Math.floor((sec || 0) / 60)).padStart(2, '0');
-  const s = String((sec || 0) % 60).padStart(2, '0');
-  return m + ':' + s;
-}
-
-function renderSteps(steps, idx, status) {
-  const el = document.getElementById('steps');
-  if (!Array.isArray(steps) || !steps.length) return;
-  el.innerHTML = steps.map((label, i) => {
-    let cls = 'step';
-    let mark = String(i + 1);
-    if (status === 'handing_off' || i < idx) {
-      cls += ' done';
-      mark = '✓';
-    } else if (i === idx) {
-      cls += (status === 'error') ? ' failed' : ' active';
-      if (status === 'error') mark = '!';
-    }
-    return '<div class="' + cls + '"><span class="idx">' + mark + '</span><span>' + label + '</span></div>';
-  }).join('');
-}
-
-async function poll() {
-  try {
-    const res = await fetch('/api/status', { cache: 'no-store' });
-    if (!res.ok) throw new Error('status ' + res.status);
-    const data = await res.json();
-    if (!initializedForm) {
-      document.getElementById('proxy').placeholder = data.proxy_configured ? '当前已配置代理，输入新地址可替换，留空保持不变' : '例如 http://192.168.1.2:7890（留空直连）';
-      document.getElementById('channel').value = data.channel || 'stable';
-      document.getElementById('mirror').value = data.mirror || 'direct';
-      initializedForm = true;
-    }
-
-    const titleMap = {
-      seed: '正在离线部署预装环境',
-      bootstrap: '正在初始化 Hermes Agent',
-      update: '正在执行官方原地更新'
-    };
-    document.getElementById('title').textContent = titleMap[data.mode] || '正在准备运行环境';
-    document.getElementById('phase').textContent = data.phase || '';
-    document.getElementById('elapsed').textContent = '已耗时 ' + fmtTime(data.elapsed_sec);
-    renderSteps(data.steps, data.step_index, data.status);
-
-    const logEl = document.getElementById('logs');
-    const atBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 48;
-    logEl.textContent = (data.logs && data.logs.length) ? data.logs.join('\\n') : '等待日志输出...';
-    if (atBottom) logEl.scrollTop = logEl.scrollHeight;
-
-    const badge = document.getElementById('badge');
-    const spin = document.getElementById('spin');
-    const errbox = document.getElementById('errbox');
-    const controls = document.getElementById('controls');
-
-    if (data.status === 'error') {
-      badge.textContent = '需要处理';
-      badge.className = 'badge err';
-      spin.style.display = 'none';
-      errbox.style.display = 'block';
-      errbox.textContent = data.error || '执行失败';
-      controls.style.display = 'flex';
-      document.getElementById('skipBtn').style.display = data.can_skip_update ? 'inline-block' : 'none';
-    } else if (data.status === 'handing_off') {
-      badge.textContent = '即将进入工作台';
-      badge.className = 'badge ok';
-      spin.style.display = 'inline-block';
-      errbox.style.display = 'none';
-      controls.style.display = 'none';
-      handoffStarted = true;
-      setTimeout(() => location.reload(), 2200);
-      return;
-    } else {
-      badge.textContent = data.mode === 'update' ? 'UPDATING' : (data.mode === 'seed' ? 'OFFLINE DEPLOY' : 'BOOTSTRAPPING');
-      badge.className = 'badge';
-      spin.style.display = 'inline-block';
-      errbox.style.display = 'none';
-      controls.style.display = 'none';
-    }
-  } catch (e) {
-    if (handoffStarted) {
-      setTimeout(() => location.reload(), 1400);
-      return;
-    }
-  }
-  setTimeout(poll, 1200);
-}
-
-function toggleLogs(btn) {
-  const el = document.getElementById('logs');
-  const collapsed = el.classList.toggle('collapsed');
-  btn.textContent = collapsed ? '展开日志' : '收起日志';
-}
-
-async function copyLogs(btn) {
-  const txt = document.getElementById('logs').textContent || '';
-  try {
-    await navigator.clipboard.writeText(txt);
-    btn.textContent = '已复制';
-    setTimeout(() => { btn.textContent = '复制日志'; }, 1500);
-  } catch (e) {
-    btn.textContent = '复制失败';
-  }
-}
-
-async function doRetry() {
-  const btn = document.getElementById('retryBtn');
-  btn.disabled = true;
-  try {
-    await fetch('/api/retry', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        proxy: document.getElementById('proxy').value.trim(),
-        clear_proxy: document.getElementById('clearProxy').checked,
-        channel: document.getElementById('channel').value,
-        mirror: document.getElementById('mirror').value,
-        pypi_index: document.getElementById('pypiIndex').value.trim()
-      })
-    });
-  } finally {
-    btn.disabled = false;
-  }
-}
-
-async function doSkip() {
-  await fetch('/api/skip-update', { method: 'POST' });
-}
-
-poll();
-</script>
-</body>
-</html>
-"""
+PORTAL_HTML = portal_page("progress.html")
+PORTAL_LOGIN_HTML = portal_page("login.html")
 
 
 class ReusableHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
-
-
-PORTAL_LOGIN_HTML = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hermes Agent 门户登录</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#170d02;color:#fff;font:15px system-ui,-apple-system,"Microsoft YaHei",sans-serif}.card{width:min(360px,calc(100% - 40px));padding:28px;border:1px solid rgba(255,172,2,.3);border-radius:16px;background:#211406;box-sizing:border-box}h1{font-size:20px;margin:0 0 8px}p{color:#bbb;margin:0 0 22px}label{display:block;margin:14px 0 6px}input,button{width:100%;box-sizing:border-box;padding:11px;border-radius:8px;border:1px solid #76531d;background:#170d02;color:white;font:inherit}button{margin-top:18px;background:#ffac02;color:#211406;font-weight:700;cursor:pointer}#error{color:#ff8d78;min-height:1.4em;margin-top:12px}</style></head><body><form class="card" id="login"><h1>Hermes Agent</h1><p>请使用配置的管理员账号和密码继续。</p><label for="username">管理员账号</label><input id="username" autocomplete="username" required><label for="password">管理员密码</label><input id="password" type="password" autocomplete="current-password" required><button>登录</button><div id="error" role="alert"></div></form><script>document.getElementById('login').addEventListener('submit',async e=>{e.preventDefault();const error=document.getElementById('error');try{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:document.getElementById('username').value,password:document.getElementById('password').value})});if(!r.ok)throw new Error('账号或密码错误，或尝试次数过多');location.reload()}catch(err){error.textContent=err.message}})</script></body></html>"""
 
 
 def make_portal_handler(state: PortalState):
@@ -1635,6 +1141,7 @@ def make_portal_handler(state: PortalState):
                 with state.lock:
                     state.status = "running"
                     state.error = ""
+                    state.step_index = 0
                     state.phase = "正在重试..."
                 state.retry_event.set()
                 self._send_json(200, {"ok": True})
@@ -1679,8 +1186,8 @@ def run_portal_task(mode: str, port: int) -> bool:
                 state.set_handing_off()
                 return
             except Exception as exc:
-                state.set_error(str(exc))
                 state.retry_event.clear()
+                state.set_error(str(exc))
                 while not _SHUTDOWN.is_set() and not state.retry_event.wait(timeout=0.5):
                     pass
                 if _SHUTDOWN.is_set():

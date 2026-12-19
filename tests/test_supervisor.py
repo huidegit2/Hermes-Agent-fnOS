@@ -59,16 +59,10 @@ class TestHermesFnOSPackaging(unittest.TestCase):
             install.mkdir(parents=True)
             marker = install / "important-user-file.txt"
             marker.write_text("preserve", encoding="utf-8")
-            install_sh = (ROOT / "app" / "scripts" / "install.sh").read_text(encoding="utf-8")
-            stage_at = install_sh.index("stage_repository()")
-            start = install_sh.index('        if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then', stage_at)
-            end = install_sh.index('        mkdir -p "$(dirname "$INSTALL_DIR")"', start)
-            guard = install_sh[start:end]
-            prelude = "#!/usr/bin/env bash\nset -e\nfail() { echo \"$1\" >&2; exit 1; }\nlog_warn() { echo \"$1\"; }\nrecover_install_dir() {\nINSTALL_DIR=\"$1\"\nTRIM_PKGVAR=\"$2\"\n"
-            script = root / "guard-test.sh"
-            script.write_text(prelude + guard + "}\nrecover_install_dir \"$1\" \"$2\"\n", encoding="utf-8")
-            result = subprocess.run(["bash", str(script), str(install), str(appdata)], text=True, capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
+            sup = load_supervisor()
+            sup.VAR_DIR = appdata
+            sup.INSTALL_DIR = install
+            sup.preserve_stale_install(lambda _: None)
             backups = list(appdata.glob("hermes-agent.broken-*"))
             self.assertEqual(len(backups), 1)
             self.assertEqual((backups[0] / marker.name).read_text(encoding="utf-8"), "preserve")
@@ -78,10 +72,41 @@ class TestHermesFnOSPackaging(unittest.TestCase):
             outside.mkdir()
             unsafe_target = outside / "hermes-agent"
             unsafe_target.mkdir()
-            bad = subprocess.run(["bash", str(script), str(unsafe_target), str(appdata)], text=True, capture_output=True)
-            self.assertNotEqual(bad.returncode, 0)
+            sup.INSTALL_DIR = unsafe_target
+            with self.assertRaises(RuntimeError):
+                sup.preserve_stale_install(lambda _: None)
             self.assertTrue(unsafe_target.exists())
-            self.assertIn("outside the app-data recovery boundary", bad.stderr)
+            sup.INSTALL_DIR = install
+            install.symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(RuntimeError):
+                sup.preserve_stale_install(lambda _: None)
+            install.unlink()
+            (install / ".git").mkdir(parents=True)
+            sup.preserve_stale_install(lambda _: None)
+            self.assertTrue((install / ".git").is_dir())
+
+    def test_online_repair_runs_before_the_upstream_installer(self):
+        sup = load_supervisor()
+        with tempfile.TemporaryDirectory() as td:
+            sup.VAR_DIR = Path(td)
+            sup.INSTALL_DIR = sup.VAR_DIR / "hermes-agent"
+            sup.INSTALL_DIR.mkdir()
+            state = sup.PortalState("bootstrap")
+
+            def installer(*args, **kwargs):
+                self.assertFalse(sup.INSTALL_DIR.exists())
+                self.assertEqual(len(list(sup.VAR_DIR.glob("hermes-agent.broken-*"))), 1)
+                return 0
+
+            with (
+                mock.patch.object(sup, "run_logged_cmd", side_effect=installer) as run,
+                mock.patch.object(sup, "stage_bundled_uv"),
+                mock.patch.object(sup, "preseed_declined_packages"),
+                mock.patch.object(sup, "webapp_dist_ready", return_value=True),
+                mock.patch.object(sup.shutil, "which", return_value="tool"),
+            ):
+                sup.run_online_bootstrap({"PATH": ""}, {}, state)
+                run.assert_called_once()
 
     def test_callbacks_and_port_sync(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -131,6 +156,25 @@ class TestHermesFnOSPackaging(unittest.TestCase):
 
     def test_supervisor_portal_and_relocation(self) -> None:
         sup = load_supervisor()
+        theme = importlib.util.spec_from_file_location("hermes_fnos_portal_theme_test", ROOT / "app/server/portal_theme.py")
+        portal_theme = importlib.util.module_from_spec(theme)
+        assert theme.loader is not None
+        theme.loader.exec_module(portal_theme)
+        login_source = (ROOT / ".." / "upstream-hermes/hermes_cli/dashboard_auth/login_page.py").read_text(encoding="utf-8")
+        template_start = login_source.index("_LOGIN_HTML_TEMPLATE = \"\"\"") + len("_LOGIN_HTML_TEMPLATE = \"\"\"")
+        template_end = login_source.index("\"\"", template_start)
+        upstream_template = login_source[template_start:template_end]
+        themed_login = portal_theme.style_login(upstream_template, ".test { color: #0000f2; }")
+        self.assertIn('id="hermes-fnos-theme"', themed_login)
+        self.assertIn("color: #0000f2", themed_login)
+        self.assertIn("{provider_buttons}", themed_login)
+        self.assertIn("{password_script}", themed_login)
+        self.assertNotIn("fonts.googleapis.com", themed_login)
+        self.assertIn("Hermes Agent</div>", themed_login)
+        rendered_login = themed_login.format(provider_buttons='<a class="provider-btn">Provider</a>', password_script="")
+        self.assertIn(".test { color: #0000f2; }", rendered_login)
+        self.assertIn("Provider</a>", rendered_login)
+        self.assertNotIn("{{", rendered_login)
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             sup.VAR_DIR = td_path
@@ -234,7 +278,7 @@ class TestHermesFnOSPackaging(unittest.TestCase):
                 self.assertTrue(sup.is_hermes_cli_installed(env_map))
                 self.assertTrue(sup.is_hermes_installed(env_map))
 
-            # Test live portal HTTP endpoints & official Hermes @nous-research/ui palette
+            # Test live portal HTTP endpoints and the shared fnOS stylesheet
             port = free_port()
             state = sup.PortalState("bootstrap")
             sup.PENDING_PASS_FILE.unlink(missing_ok=True)
@@ -298,8 +342,19 @@ class TestHermesFnOSPackaging(unittest.TestCase):
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
                     html_body = r.read().decode("utf-8")
                     self.assertIn("/api/login", html_body)
-                    self.assertIn("#170d02", html_body)
-                    self.assertIn("#ffac02", html_body)
+                    self.assertIn("管理员登录", html_body)
+                    self.assertIn("管理员密码", html_body)
+                    self.assertNotIn("???", html_body)
+                    self.assertIn("#0000f2", html_body)
+                    self.assertIn("#f2f2f2", html_body)
+                    self.assertIn("border-radius: 0", html_body)
+                    self.assertIn("background: var(--paper)", html_body)
+                    self.assertNotIn("invert(", html_body)
+                    self.assertNotIn("mix-blend-mode", html_body)
+                    self.assertNotIn('content: "fnOS"', html_body)
+                    icon = (ROOT / "app/ui/images/icon_64.png").read_bytes()
+                    self.assertIn(base64.b64encode(icon).decode("ascii"), html_body)
+                    self.assertNotIn("#ffac02", html_body)
                     self.assertIn("Hermes Agent", html_body)
                 with self.assertRaises(urllib.error.HTTPError) as denied:
                     urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5)
@@ -314,6 +369,16 @@ class TestHermesFnOSPackaging(unittest.TestCase):
                 with opener.open(login_req, timeout=5) as r:
                     self.assertEqual(r.status, 200)
                 self.assertTrue(any(c.name == "hermes_portal_session" for c in cookie_jar))
+                with opener.open(f"http://127.0.0.1:{port}/", timeout=5) as r:
+                    progress = r.read().decode("utf-8")
+                    self.assertIn("下载与初始化", progress)
+                    self.assertIn("/api/status", progress)
+                    self.assertIn("/api/retry", progress)
+                    self.assertIn("/api/skip-update", progress)
+                    self.assertIn("prefers-reduced-motion", progress)
+                    self.assertEqual(progress.count('id="copy"'), 1)
+                    self.assertEqual(html_body.split("<style>")[1].split("</style>")[0],
+                                     progress.split("<style>")[1].split("</style>")[0])
                 with opener.open(f"http://127.0.0.1:{port}/api/status", timeout=5) as r:
                     status_json = json.loads(r.read().decode("utf-8"))
                     self.assertEqual(status_json["mode"], "bootstrap")

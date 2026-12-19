@@ -18,7 +18,7 @@ jobs:
           from pathlib import Path
           import sys
           patterns = [
-              "build.sh", "scripts/*.sh", "scripts/*.py", "app/server/*.py",
+              "build.sh", "scripts/*.sh", "scripts/*.py", "app/server/*.py", "app/server/*.html", "app/server/*.css",
               "app/scripts/*.sh", "app/runtime/lowmem/*.py", "tests/*.py", "cmd/*", "wizard/*", "manifest", "config/*", "app/ui/config"
           ]
           bad = []

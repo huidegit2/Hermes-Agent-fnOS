@@ -91,7 +91,7 @@ def update_manifest_version(new_ver: str) -> None:
         if line.split("=", 1)[0].strip() == "version":
             line = f"version               = {new_ver}\n"
         lines.append(line)
-    p.write_text("".join(lines), encoding="utf-8")
+    p.write_text("".join(lines), encoding="utf-8", newline="\n")
 
 
 def sync_uv_pins(lock_data: dict) -> str:
@@ -117,12 +117,12 @@ def sync_uv_pins(lock_data: dict) -> str:
         rf"\g<1>{arm_sha}\2",
         text,
     )
-    build_sh.write_text(text, encoding="utf-8")
+    build_sh.write_text(text, encoding="utf-8", newline="\n")
 
     sup_py = ROOT / "app" / "server" / "supervisor.py"
     sup_text = sup_py.read_text(encoding="utf-8")
     sup_text = re.sub(r'UV_PIN_VERSION = "[^"]+"', f'UV_PIN_VERSION = "{uv_ver}"', sup_text)
-    sup_py.write_text(sup_text, encoding="utf-8")
+    sup_py.write_text(sup_text, encoding="utf-8", newline="\n")
     print(f"Synced uv pin -> {uv_ver} (x64={x64_sha[:12]}, arm64={arm_sha[:12]})")
     return uv_ver
 
@@ -147,9 +147,9 @@ def update_changelog(new_ver: str, tag: str) -> None:
             updated = existing[: idx + 1] + entry + existing[idx + 1 :]
         else:
             updated = existing.rstrip() + "\n\n" + entry
-        cl.write_text(updated, encoding="utf-8")
+        cl.write_text(updated, encoding="utf-8", newline="\n")
     else:
-        cl.write_text("# 更新日志 (CHANGELOG)\n\n" + entry, encoding="utf-8")
+        cl.write_text("# 更新日志 (CHANGELOG)\n\n" + entry, encoding="utf-8", newline="\n")
 
 
 def write_github_output(values: dict[str, str]) -> None:
@@ -166,11 +166,12 @@ def main() -> int:
     parser.add_argument("--tag", default="", help="Explicit upstream tag to sync (e.g. v1.0.6)")
     parser.add_argument("--force", action="store_true", help="Sync even if version matches local manifest")
     parser.add_argument("--check-only", action="store_true", help="Check upstream version without modifying files")
+    parser.add_argument("--skip-existing-tag", action="store_true", help="Skip versions already tagged in a full checkout")
     args = parser.parse_args()
 
     local_ver = read_local_version()
-    tag = args.tag.strip() or fetch_latest_tag()
-    upstream_ver = validate_version(tag)
+    upstream_ver = validate_version(args.tag.strip() or fetch_latest_tag())
+    tag = f"v{upstream_ver}"
 
     print(f"Local version:    {local_ver}")
     print(f"Upstream release: {tag} ({upstream_ver})")
@@ -180,8 +181,18 @@ def main() -> int:
         raise RuntimeError(f"Refusing to downgrade local version {local_ver} to {upstream_ver}")
     should_sync = args.force or newer or bool(args.tag.strip())
 
+    if should_sync and args.skip_existing_tag and not args.check_only:
+        # Scheduled runs fetch all tags, including historical versions no longer on main.
+        ref = subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/tags/{tag}"], cwd=ROOT)
+        if ref.returncode not in (0, 1):
+            ref.check_returncode()
+        if ref.returncode == 0:
+            print(f"::warning::Skipped {tag}: this package tag already exists. Keeping main at v{local_ver}. "
+                  "No release created or replaced. Check the tag and release before publishing manually.")
+            should_sync = False
+
     if args.check_only or not should_sync:
-        print("No upstream update needed." if not should_sync else "Check-only mode: update available.")
+        print("No sync performed." if not should_sync else "Check-only mode: update available.")
         write_github_output({
             "changed": "false",
             "version": local_ver,

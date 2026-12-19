@@ -21,8 +21,8 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$APP_DIR/seed" "$APP_DIR/server" "$APP_DIR/ui" "$APP_DIR/scripts" "$APP_DIR/runtime/bin" "$APP_DIR/runtime/lib" "$APP_DIR/runtime/lowmem" "$VAR_DIR" "$SHARE_DIR"
-cp -a "$ROOT/app/server/supervisor.py" "$ROOT/app/server/portal_auth.py" "$APP_DIR/server/"
-cp -a "$ROOT/app/ui/config" "$APP_DIR/ui/"
+cp -a "$ROOT/app/server/"*.{py,html,css} "$APP_DIR/server/"
+cp -a "$ROOT/app/ui/config" "$ROOT/app/ui/images" "$APP_DIR/ui/"
 cp -a "$ROOT/app/scripts/install.sh" "$ROOT/app/scripts/watchdog.sh" "$APP_DIR/scripts/"
 cp -a "$ROOT/app/runtime/lowmem/sitecustomize.py" "$APP_DIR/runtime/lowmem/"
 if [[ "$SEED_TAR" == *.xz ]]; then
@@ -53,16 +53,12 @@ READY=0
 LAST_HTTP=""
 for i in $(seq 1 120); do
     LAST_HTTP="$(curl -sS -iL --max-time 3 "http://127.0.0.1:${PORT}/" 2>/dev/null || true)"
-    HTTP_CODE="$(printf '%s\n' "$LAST_HTTP" | awk 'BEGIN { IGNORECASE=1 } /^HTTP\// { code=$2 } END { print code }')"
-    if [ "$HTTP_CODE" = "200" ] && echo "$LAST_HTTP" | grep -qiE "hermes|sign in|login|__HERMES|<!doctype html" && ! echo "$LAST_HTTP" | grep -q "正在准备运行环境"; then
-        if echo "$LAST_HTTP" | grep -q 'id="login"'; then
-            sleep 1
-            continue
-        fi
+    HTTP_CODE="$(awk '/^HTTP\// { code=$2 } END { print code }' <<< "$LAST_HTTP")"
+    if [ "$HTTP_CODE" = "200" ] && grep -q '/auth/password-login' <<< "$LAST_HTTP"; then
         READY=1
         echo "    ✓ 检测到官方 Hermes Webapp 已在端口 $PORT 响应 (第 ${i} 秒)!"
         echo "--- HTTP 响应头摘要 ---"
-        echo "$LAST_HTTP" | head -n 20
+        head -n 12 <<< "$LAST_HTTP"
         break
     fi
     sleep 1
@@ -73,11 +69,12 @@ tail -n 30 "$VAR_DIR/hermes-fnos.log" || true
 
 if [ "$READY" -ne 1 ]; then
     echo "--- 最后一次 HTTP 响应 ---"
-    echo "$LAST_HTTP" | head -n 30
+    head -n 20 <<< "$LAST_HTTP"
     echo "✗ E2E 失败：超时未检测到官方 Hermes Webapp 响应" >&2
     exit 1
 fi
 
+grep -q 'id="hermes-fnos-theme"' <<< "$LAST_HTTP" || { echo "Gateway 登录页未加载 fnOS 样式" >&2; exit 1; }
 echo "==> [E2E 4/4] 验证轻量守护、中文默认、低内存配置、安全凭据与平滑停止..."
 [ ! -f "$VAR_DIR/.pending_password" ] || { echo "✗ 临时密码文件未清除!" >&2; exit 1; }
 grep -q "password_hash:" "$VAR_DIR/home/config.yaml" || { echo "✗ config.yaml 中未写入 password_hash!" >&2; exit 1; }

@@ -1,2 +1,9 @@
 #!/bin/bash
-exit 0
+# fnOS removes the package and may revoke access to shares before uninstall_callback.
+set -eu
+if [[ "${hermes_uninstall_private:-}" != delete && "${hermes_uninstall_workspace:-}" != delete ]]; then
+    exit 0
+fi
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+cmd_dir="$(cd "$(dirname "$0")" && pwd)"
+exec python3 -I "${TRIM_APPDEST:-$cmd_dir/../app}/server/uninstall.py" "$cmd_dir/main"
