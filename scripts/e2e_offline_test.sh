@@ -6,7 +6,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SEED_TAR="${1:-$ROOT/.build-cache/hermes-seed-1.0.6-x86_64.tar.xz}"
+VERSION="$(awk -F= '$1 ~ /^version[[:space:]]*$/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' "$ROOT/manifest")"
+SEED_TAR="${1:-$ROOT/.build-cache/hermes-seed-${VERSION}-x86_64.tar.xz}"
 TEST_ROOT="/tmp/fnos-hermes-e2e-$$"
 APP_DIR="$TEST_ROOT/app"
 VAR_DIR="$TEST_ROOT/var"

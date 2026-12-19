@@ -56,7 +56,7 @@ jobs:
 
       - name: Run unit tests after sync
         if: steps.sync.outputs.changed == 'true'
-        run: python3 -m unittest -v tests/test_supervisor.py
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
 
       - name: Commit, tag, and push upstream sync
         id: commit
@@ -66,7 +66,7 @@ jobs:
           TAG="v${VER}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add manifest CHANGELOG.md build.sh app/server/supervisor.py app/scripts/install.sh assets/ ICON.PNG ICON_256.PNG app/ui/images/ UPSTREAM_LICENSE
+          git add manifest CHANGELOG.md README.md build.sh app/server/supervisor.py app/scripts/install.sh app/scripts/watchdog.sh app/runtime/lowmem/ tests/ assets/ ICON.PNG ICON_256.PNG app/ui/images/ UPSTREAM_LICENSE wizard/ cmd/ .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/sync-upstream.yml scripts/e2e_offline_test.sh scripts/fix_lf.py docs/
           if ! git diff --cached --quiet; then
             git commit -m "chore: sync upstream Hermes Agent ${TAG}"
             git push origin main
