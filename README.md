@@ -124,7 +124,7 @@ Slim 包内置预编译静态 Web 前端，避免 NAS 首次启动现场构建�
 
 - `CI Checks`：脚本语法、配置与单元测试。
 - `Build and Release FPK`：构建 Full/Slim 安装包，执行离线 E2E 并发布 Release。
-- `Sync Upstream`：定期检查上游 Hermes Agent 新稳定版并同步封装资源。
+- `Sync Upstream`：每 6 小时自动检查上游 Hermes Agent 新稳定版，保持与上游版本号一致，自动同步封装资源、构建双架构安装包并更新 FnDepot 索引。
 
 发布是否签名以对应 Release 说明为准。构建流水线需要仓库配置可用的 fnOS 签名证书 Secrets 才会输出已签名安装包。
 

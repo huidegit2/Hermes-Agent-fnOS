@@ -64,11 +64,21 @@ def validate_version(ver: str) -> str:
 
 
 def fetch_latest_tag() -> str:
-    data = json.loads(http_get(f"https://api.github.com/repos/{UPSTREAM_REPO}/releases/latest").decode("utf-8"))
-    tag = str(data.get("tag_name") or "").strip()
-    if not SEMVER_RE.fullmatch(tag):
-        raise RuntimeError(f"Unexpected upstream release tag: {tag!r}")
-    return tag
+    try:
+        data = json.loads(http_get(f"https://api.github.com/repos/{UPSTREAM_REPO}/releases/latest").decode("utf-8"))
+        tag = str(data.get("tag_name") or "").strip()
+        if SEMVER_RE.fullmatch(tag):
+            return tag
+    except Exception:
+        pass
+    releases = json.loads(http_get(f"https://api.github.com/repos/{UPSTREAM_REPO}/releases?per_page=20").decode("utf-8"))
+    for rel in releases:
+        if rel.get("draft") or rel.get("prerelease"):
+            continue
+        tag = str(rel.get("tag_name") or "").strip()
+        if SEMVER_RE.fullmatch(tag):
+            return tag
+    raise RuntimeError("Could not find a stable SemVer release from upstream")
 
 
 def download_raw(tag: str, repo_path: str) -> bytes:
@@ -184,7 +194,7 @@ def main() -> int:
     print(f"Upstream release: {tag} ({upstream_ver})")
 
     newer = parse_version_tuple(upstream_ver) > parse_version_tuple(local_ver)
-    if parse_version_tuple(upstream_ver) < parse_version_tuple(local_ver):
+    if parse_version_tuple(upstream_ver) < parse_version_tuple(local_ver) and not args.force:
         raise RuntimeError(f"Refusing to downgrade local version {local_ver} to {upstream_ver}")
     should_sync = args.force or newer or bool(args.tag.strip())
 

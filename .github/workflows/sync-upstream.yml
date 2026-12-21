@@ -2,17 +2,17 @@ name: Sync Upstream Hermes Agent
 
 on:
   schedule:
-    # 每天北京时间 10:00 (UTC 02:00) 自动检查上游 NousResearch/hermes-agent 新发行版
-    - cron: "0 2 * * *"
+    # 每 6 小时自动检查上游 NousResearch/hermes-agent 新稳定发行版，并自动构建发布同版本号安装包
+    - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
       tag:
-        description: "指定同步的上游版本 Tag（例如 v1.0.6；留空自动检查最新稳定版）"
+        description: "指定同步的上游版本 Tag（例如 v1.0.8；留空自动检查最新稳定版）"
         required: false
         default: ""
         type: string
       force:
-        description: "即使版本相同也强制重新同步并触发编译发布"
+        description: "即使版本/Tag/Release 已存在，也强制覆盖同步并重新构建发布"
         required: false
         default: false
         type: boolean
@@ -71,16 +71,21 @@ jobs:
       - name: Commit, tag, and push upstream sync
         id: commit
         if: steps.sync.outputs.changed == 'true'
+        env:
+          FORCE_SYNC: ${{ inputs.force }}
         run: |
+          set -euo pipefail
           VER="${{ steps.sync.outputs.version }}"
           TAG="v${VER}"
-          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-            echo "Local tag $TAG already exists; refusing to move it" >&2
-            exit 1
-          fi
-          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
-            echo "Remote tag $TAG already exists; refusing to replace it" >&2
-            exit 1
+          if [ "$FORCE_SYNC" != "true" ]; then
+            if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+              echo "Local tag $TAG already exists; refusing to move it (pass force=true to overwrite)" >&2
+              exit 1
+            fi
+            if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+              echo "Remote tag $TAG already exists; refusing to replace it (pass force=true to overwrite)" >&2
+              exit 1
+            fi
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -89,8 +94,13 @@ jobs:
             git commit -m "chore: sync upstream Hermes Agent ${TAG}"
             git push origin main
           fi
-          git tag "$TAG"
-          git push origin "refs/tags/${TAG}"
+          if [ "$FORCE_SYNC" = "true" ]; then
+            git tag -f "$TAG"
+            git push --force origin "refs/tags/${TAG}"
+          else
+            git tag "$TAG"
+            git push origin "refs/tags/${TAG}"
+          fi
           echo "ref=refs/tags/${TAG}" >> "$GITHUB_OUTPUT"
 
   release:
@@ -101,4 +111,5 @@ jobs:
       version: ${{ needs.sync.outputs.version }}
       ref: ${{ needs.sync.outputs.ref }}
       dry_run: false
+      overwrite: ${{ inputs.force == true }}
     secrets: inherit

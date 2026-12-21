@@ -4,6 +4,9 @@
 
 - 自动同步上游 [NousResearch/hermes-agent v1.0.8](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.8)
 - 同步上游官方 `install.sh`、图标资源与 `pm/lock.json` 中的 `uv` 版本校验值
+- 修复引导门户预设 PyPI 镜像传播、`skip_update` 重试循环、`fnos.env` 引号解析与原子写入、卸载前孤儿进程清理等问题
+- 适配 [FnDepot V2](https://github.com/EWEDLCM/FnDepot) 外部应用源规范（新增根目录 `fnpack.json` 与自动校验/发布联动）
+- 修复同步上游与强制覆盖构建流程，定时每 6 小时自动追踪上游稳定版并保持与上游版本号一致
 - 自动预编译跨平台静态 Webapp 前端与 `x86_64` 离线种子并发布双架构 `.fpk`
 
 ## [1.0.6] - 2026-12-19

@@ -7,7 +7,7 @@ on:
   workflow_call:
     inputs:
       version:
-        description: "Release version (e.g. 1.0.6)"
+        description: "Release version (e.g. 1.0.8)"
         required: true
         type: string
       ref:
@@ -20,6 +20,11 @@ on:
         required: false
         default: false
         type: boolean
+      overwrite:
+        description: "Overwrite existing GitHub Release assets and fnpack.json entry for this version"
+        required: false
+        default: false
+        type: boolean
   workflow_dispatch:
     inputs:
       version:
@@ -29,6 +34,11 @@ on:
         type: string
       dry_run:
         description: "仅构建与 E2E 验证，不发布 GitHub Release"
+        required: false
+        default: false
+        type: boolean
+      overwrite:
+        description: "如同名 Release 已存在，允许覆盖资产并同步更新 fnpack.json"
         required: false
         default: false
         type: boolean
@@ -264,11 +274,21 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.build-full-and-frontend.outputs.version }}
+          OVERWRITE: ${{ inputs.overwrite }}
         run: |
+          set -euo pipefail
           TAG="v${VERSION}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists. Refusing to overwrite immutable release assets." >&2
-            exit 1
+            if [ "$OVERWRITE" = "true" ]; then
+              echo "Release $TAG exists and overwrite=true; replacing assets and updating notes."
+              gh release upload "$TAG" release-assets/* --clobber
+              gh release edit "$TAG" \
+                --title "Hermes Agent fnOS ${TAG}" \
+                --notes-file RELEASE_NOTES.md
+            else
+              echo "Release $TAG already exists. Refusing to overwrite immutable release assets (pass overwrite=true to replace)." >&2
+              exit 1
+            fi
           else
             gh release create "$TAG" release-assets/* \
               --title "Hermes Agent fnOS ${TAG}" \
@@ -278,11 +298,16 @@ jobs:
       - name: Update FnDepot V2 fnpack.json on main
         env:
           VERSION: ${{ needs.build-full-and-frontend.outputs.version }}
+          OVERWRITE: ${{ inputs.overwrite }}
         run: |
           set -euo pipefail
           git fetch origin main
           git checkout -B main origin/main
-          python3 scripts/update_fnpack.py --version "$VERSION" --assets-dir release-assets --validate
+          FNPACK_ARGS=(--version "$VERSION" --assets-dir release-assets --validate)
+          if [ "$OVERWRITE" = "true" ]; then
+            FNPACK_ARGS+=(--allow-overwrite)
+          fi
+          python3 scripts/update_fnpack.py "${FNPACK_ARGS[@]}"
           if ! git diff --quiet -- fnpack.json; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
