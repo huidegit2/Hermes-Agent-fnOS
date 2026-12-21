@@ -56,9 +56,19 @@
 |---|---|---:|---|
 | `com.hermes.agent-slim-arm64.fpk` | ARM64 | 34 MB | ARM64 飞牛；小包安装，首次启动联网准备上游环境 |
 | `com.hermes.agent-slim-x86_64.fpk` | x86_64 | 35 MB | x86 飞牛；小包安装，首次启动联网准备上游环境 |
-| `com.hermes.agent-full-x86_64.fpk` | x86_64 | 548 MB | x86 飞牛离线或内网环境；内置预装运行环境 |
+| `com.hermes.agent-full-x86_64.fpk` | x86_64 | ~790 MB | x86 飞牛离线或内网环境；内置预装运行环境 |
 
 Slim 包内置预编译静态 Web 前端，避免 NAS 首次启动现场构建。Full 离线包目前提供 x86_64 架构。
+
+## 通过 FnDepot 外部应用源安装
+
+本仓库已按 [FnDepot 外部应用源 V2 规范](https://github.com/EWEDLCM/FnDepot) 提供根目录 [`fnpack.json`](fnpack.json)，支持在 FnDepot 客户端（`> 0.0.7`）中直接添加本仓库作为外部源，自动按 NAS 架构（`x86` / `arm`）匹配安装包并校验 SHA-256：
+
+- **GitHub 仓库地址**：`https://github.com/huidegit2/Hermes-Agent-fnOS`
+- **JSON 直链地址**：`https://raw.githubusercontent.com/huidegit2/Hermes-Agent-fnOS/main/fnpack.json`
+
+> [!NOTE]
+> FnDepot 源默认分发轻量引导版（Slim，x86_64 / ARM64）；如需离线内网全量预装版（Full x86_64），请从 [GitHub Releases](https://github.com/huidegit2/Hermes-Agent-fnOS/releases) 手动下载安装。
 
 ## 快速安装
 

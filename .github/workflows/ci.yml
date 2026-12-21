@@ -18,7 +18,7 @@ jobs:
           from pathlib import Path
           import sys
           patterns = [
-              "build.sh", "scripts/*.sh", "scripts/*.py", "app/server/*.py", "app/server/*.html", "app/server/*.css",
+              "build.sh", "fnpack.json", "scripts/*.sh", "scripts/*.py", "app/server/*.py", "app/server/*.html", "app/server/*.css",
               "app/scripts/*.sh", "app/runtime/lowmem/*.py", "tests/*.py", "cmd/*", "wizard/*", "manifest", "config/*", "app/ui/config"
           ]
           bad = []
@@ -42,6 +42,9 @@ jobs:
           for f in build.sh scripts/build_seed.sh scripts/e2e_offline_test.sh cmd/* app/scripts/install.sh app/scripts/watchdog.sh; do
             bash -n "$f"
           done
+
+      - name: Validate FnDepot V2 fnpack.json
+        run: python3 scripts/update_fnpack.py --validate
 
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v

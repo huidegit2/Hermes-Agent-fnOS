@@ -154,6 +154,14 @@ class TestHermesFnOSPackaging(unittest.TestCase):
             ui_cfg3 = json.loads((app_dir / "ui" / "config").read_text(encoding="utf-8"))
             self.assertEqual(ui_cfg3[".url"]["com.hermes.agent.Application"]["port"], "9345")
 
+            # Reject invalid proxy scheme and leading-zero port in callbacks
+            bad_proxy_env = dict(env, hermes_proxy="ftp://192.168.1.2:21")
+            res_bad_proxy = subprocess.run(["bash", str(ROOT / "cmd" / "install_callback")], env=bad_proxy_env, capture_output=True, text=True)
+            self.assertNotEqual(res_bad_proxy.returncode, 0)
+            bad_port_env = dict(env, hermes_port="09120")
+            res_bad_port = subprocess.run(["bash", str(ROOT / "cmd" / "config_callback")], env=bad_port_env, capture_output=True, text=True)
+            self.assertNotEqual(res_bad_port.returncode, 0)
+
     def test_supervisor_portal_and_relocation(self) -> None:
         sup = load_supervisor()
         theme = importlib.util.spec_from_file_location("hermes_fnos_portal_theme_test", ROOT / "app/server/portal_theme.py")
@@ -242,6 +250,7 @@ class TestHermesFnOSPackaging(unittest.TestCase):
             self.assertIn("hermes.fnos.display.language", patched_html)
 
             env_map = sup.build_subprocess_env(sup.current_settings())
+            self.assertEqual(env_map["HERMES_APP_DIR"], str(sup.APP_DIR))
             self.assertEqual(env_map["MALLOC_ARENA_MAX"], "2")
             self.assertEqual(env_map["MALLOC_MMAP_THRESHOLD_"], "65536")
             self.assertEqual(env_map["MALLOC_TRIM_THRESHOLD_"], "65536")
@@ -258,8 +267,25 @@ class TestHermesFnOSPackaging(unittest.TestCase):
             self.assertEqual(sup.resolve_pypi_index({"HERMES_MIRROR": "custom", "HERMES_PYPI_INDEX": "https://pypi.example/simple/"}), "https://pypi.example/simple/")
             self.assertEqual(sup.resolve_pypi_index({"HERMES_MIRROR": "direct", "HERMES_PYPI_INDEX": "https://stale.example/simple/"}), "")
 
+            # Preset mirror must propagate into build_subprocess_env even if HERMES_PYPI_INDEX is blank,
+            # and direct mode must not leak a stale HERMES_PYPI_INDEX.
+            huawei_env = sup.build_subprocess_env({"HERMES_PORT": "9120", "HERMES_MIRROR": "huawei", "HERMES_PYPI_INDEX": ""})
+            self.assertEqual(huawei_env["UV_INDEX_URL"], "https://repo.huaweicloud.com/repository/pypi/simple/")
+            self.assertEqual(huawei_env["PIP_INDEX_URL"], "https://repo.huaweicloud.com/repository/pypi/simple/")
+            direct_env = sup.build_subprocess_env({"HERMES_PORT": "9120", "HERMES_MIRROR": "direct", "HERMES_PYPI_INDEX": "https://stale.example/simple/"})
+            self.assertNotIn("UV_INDEX_URL", direct_env)
+            self.assertNotIn("PIP_INDEX_URL", direct_env)
+
+            # shlex round-trip for values containing single quotes
+            sup.save_env_file(sup.CONFIG_ENV, {"HERMES_PORT": "9120", "HERMES_USERNAME": "o'neill", "HERMES_PROXY": "http://u:p'q@127.0.0.1:7890"})
+            parsed_env = sup.parse_env_file(sup.CONFIG_ENV)
+            self.assertEqual(parsed_env["HERMES_USERNAME"], "o'neill")
+            self.assertEqual(parsed_env["HERMES_PROXY"], "http://u:p'q@127.0.0.1:7890")
+            sup.CONFIG_ENV.unlink(missing_ok=True)
+
             sup.write_gateway_runtime_env(env_map, sup.current_settings())
             runtime_env_text = sup.RUNTIME_ENV_FILE.read_text(encoding="utf-8")
+            self.assertIn("export HERMES_APP_DIR=", runtime_env_text)
             self.assertIn("export HERMES_FNOS_LOWMEM=1", runtime_env_text)
             self.assertIn("export MALLOC_ARENA_MAX=2", runtime_env_text)
             self.assertIn("export HERMES_WEBAPP_DIST=", runtime_env_text)
@@ -394,7 +420,7 @@ class TestHermesFnOSPackaging(unittest.TestCase):
                     self.assertTrue(any("测试日志行" in line and "\x1b" not in line for line in status_json["logs"]))
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/retry",
-                    data=json.dumps({"proxy": "http://127.0.0.1:7890", "channel": "main"}).encode("utf-8"),
+                    data=json.dumps({"proxy": "http://127.0.0.1:7890", "channel": "main", "mirror": "huawei", "pypi_index": ""}).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
@@ -404,6 +430,8 @@ class TestHermesFnOSPackaging(unittest.TestCase):
                 saved = sup.current_settings()
                 self.assertEqual(saved["HERMES_PROXY"], "http://127.0.0.1:7890")
                 self.assertEqual(saved["HERMES_CHANNEL"], "main")
+                self.assertEqual(saved["HERMES_MIRROR"], "huawei")
+                self.assertEqual(saved["HERMES_PYPI_INDEX"], "https://repo.huaweicloud.com/repository/pypi/simple/")
             finally:
                 srv.shutdown()
                 srv.server_close()

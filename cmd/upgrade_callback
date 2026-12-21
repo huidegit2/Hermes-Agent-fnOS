@@ -10,7 +10,7 @@ if [ -f "$VAR_DIR/fnos.env" ]; then
     # shellcheck disable=SC1090
     . "$VAR_DIR/fnos.env" 2>/dev/null || true
     UI_CONFIG="$APP_DIR/ui/config"
-    if [ -n "${HERMES_PORT:-}" ] && [ -f "$UI_CONFIG" ]; then
+    if [[ "${HERMES_PORT:-}" =~ ^[1-9][0-9]{3,4}$ ]] && [ "$HERMES_PORT" -ge 1024 ] && [ "$HERMES_PORT" -le 65535 ] && [ -f "$UI_CONFIG" ]; then
         sed -i -E "s/\"port\"[[:space:]]*:[[:space:]]*\"[0-9]+\"/\"port\": \"$HERMES_PORT\"/g" "$UI_CONFIG" 2>/dev/null || true
     fi
 fi

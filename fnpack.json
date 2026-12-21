@@ -1,0 +1,91 @@
+{
+  "schema_version": "2",
+  "source_info": {
+    "name": "Hermes Agent fnOS 应用源",
+    "author": "huidegit2",
+    "homepage": "https://github.com/huidegit2/Hermes-Agent-fnOS",
+    "description": "NousResearch/hermes-agent 飞牛 fnOS 纯原生 .fpk 应用源（免 Docker，支持 x86_64 与 ARM64）。",
+    "i18n": {
+      "en-US": {
+        "name": "Hermes Agent fnOS Source",
+        "description": "Native fnOS .fpk source for NousResearch/hermes-agent (Docker-free, x86_64 and ARM64)."
+      }
+    }
+  },
+  "apps": {
+    "com.hermes.agent": {
+      "display_name": "Hermes Agent",
+      "desc": "<p><b>Hermes Agent</b>（上游原版开源自主 AI Agent，Nous Research / MIT 协议）飞牛 fnOS 原生应用版，<b>无需 Docker 容器</b>，直接以非 root 独立沙箱工具链运行。</p><p><b>核心特性</b><br>1. <b>原生隔离运行时</b>：通过上游官方 <code>pm</code> + <code>uv</code> 托管独立的 Python 3.14 与 Node 运行环境，不修改飞牛系统 Python 或宿主机依赖。<br>2. <b>开箱即用 Web 工作台 + Gateway</b>：启动即提供 Hermes 官方 Webapp 工作台（默认端口 <code>9120</code>），内置用户名/密码鉴权保护，原生支持多轮对话、长期记忆、Skills、定时任务、MCP 以及 Telegram / Discord / 飞书 / 钉钉 / 企业微信等消息通道。<br>3. <b>双轨持续更新，数据永不丢失</b>：Hermes 源码与虚拟环境部署在可写数据区，既支持随时原地执行官方 <code>hermes update</code> 紧跟上游最新版，也支持后续飞牛 <code>.fpk</code> 无损升级；API 密钥、记忆、对话记录与 Skills 独立保存在私有数据目录，共享目录 <code>hermes/workspace</code> 可在飞牛文件管理中直接访问。<br>4. <b>架构说明</b>：本源默认分发内置预编译静态 Web 前端的轻量引导版（Slim，x86_64 / ARM64）；如需离线内网全量预装版（Full x86_64），可在 GitHub Releases 下载。</p>",
+      "platform": [
+        "x86",
+        "arm"
+      ],
+      "categories": [
+        "AI赋能",
+        "编程开发"
+      ],
+      "icon_url": "./ICON_256.PNG",
+      "readme_url": "./README.md",
+      "bug_report_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/issues",
+      "details_updated_at": "2026-12-21T16:34:24+08:00",
+      "maintainer": "Nous Research",
+      "maintainer_url": "https://github.com/NousResearch/hermes-agent",
+      "distributor": "huidegit2",
+      "distributor_url": "https://github.com/huidegit2/Hermes-Agent-fnOS",
+      "run_as": "package",
+      "install_type": "",
+      "is_docker": false,
+      "service_port": "9120",
+      "i18n": {
+        "en-US": {
+          "display_name": "Hermes Agent",
+          "desc": "<p><b>Hermes Agent</b> (upstream open-source autonomous AI Agent by Nous Research, MIT License) packaged as a native fnOS <code>.fpk</code> app with <b>no Docker required</b>, running under an isolated non-root toolchain.</p><p><b>Highlights</b><br>1. <b>Isolated native runtime</b>: manages Python 3.14 and Node via upstream <code>pm</code> + <code>uv</code> without modifying host dependencies.<br>2. <b>Built-in Webapp + Gateway</b>: serves the official Hermes Webapp (default port <code>9120</code>) with password auth, long-term memory, Skills, cron, MCP, and messaging connectors.<br>3. <b>Dual-track upgrades</b>: supports both in-place <code>hermes update</code> and lossless <code>.fpk</code> upgrades while preserving private data and the shared <code>hermes/workspace</code> folder.</p>"
+        }
+      },
+      "releases": {
+        "1.0.6": {
+          "changelog": "同步上游 Hermes Agent v1.0.6；支持华为云/阿里云/腾讯云及自定义 PyPI 镜像加速、管理员认证与限速保护、Hermes 官网风格登录与初始化页面，以及卸载时可选清理应用私有数据与共享工作区。",
+          "updated_at": "2026-12-19T18:06:50+08:00",
+          "i18n": {
+            "en-US": {
+              "changelog": "Aligned with upstream Hermes Agent v1.0.6; added PyPI mirror options, authenticated bootstrap portal with rate limiting, refreshed portal/login styling, and optional uninstall data cleanup."
+            }
+          },
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.0.6/com.hermes.agent-slim-x86_64.fpk",
+              "sha256": "9266e43b271609b3f641e6f2f77efb0ebc0fb07c0718c277dc6701559a5b4990",
+              "size": 35675203
+            },
+            "arm": {
+              "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.0.6/com.hermes.agent-slim-arm64.fpk",
+              "sha256": "606167deeb3deec592969c4ed1864c423b2a01f66b025dc2ed392c28f4522c9d",
+              "size": 35272955
+            }
+          }
+        },
+        "1.0.8": {
+          "changelog": "自动同步上游 NousResearch/hermes-agent v1.0.8，同步官方 install.sh、图标资源与预编译静态 Webapp 前端，发布 x86_64 与 ARM64 双架构安装包。",
+          "updated_at": "2026-12-21T16:34:24+08:00",
+          "i18n": {
+            "en-US": {
+              "changelog": "Synced with upstream NousResearch/hermes-agent v1.0.8, including updated install.sh, official artwork, and prebuilt static Webapp frontend for x86_64 and ARM64."
+            }
+          },
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.0.8/com.hermes.agent-slim-x86_64.fpk",
+              "sha256": "1ab40ccabb7f025587fdcb87abf83f1499a8ef60faa8be204f6316035f41a367",
+              "size": 35821840
+            },
+            "arm": {
+              "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.0.8/com.hermes.agent-slim-arm64.fpk",
+              "sha256": "79f1c24d21dd17e323ed57019eb234521a07b218d50735a69f9ca98fcec0f9c8",
+              "size": 35417965
+            }
+          }
+        }
+      }
+    }
+  }
+}

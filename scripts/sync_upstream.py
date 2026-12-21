@@ -123,6 +123,13 @@ def sync_uv_pins(lock_data: dict) -> str:
     sup_text = sup_py.read_text(encoding="utf-8")
     sup_text = re.sub(r'UV_PIN_VERSION = "[^"]+"', f'UV_PIN_VERSION = "{uv_ver}"', sup_text)
     sup_py.write_text(sup_text, encoding="utf-8", newline="\n")
+
+    build_seed = ROOT / "scripts" / "build_seed.sh"
+    if build_seed.is_file():
+        seed_text = build_seed.read_text(encoding="utf-8")
+        seed_text = re.sub(r'UV_VERSION="\$\{UV_VERSION:-[^"]+\}"', f'UV_VERSION="${{UV_VERSION:-{uv_ver}}}"', seed_text)
+        build_seed.write_text(seed_text, encoding="utf-8", newline="\n")
+
     print(f"Synced uv pin -> {uv_ver} (x64={x64_sha[:12]}, arm64={arm_sha[:12]})")
     return uv_ver
 

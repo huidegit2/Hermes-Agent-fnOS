@@ -94,7 +94,7 @@ if [ "$MODE" = "full" ]; then
     echo "==> [3/6] 准备 Full 离线预装种子包 (.tar.xz)..."
     SEED_TAR="${HERMES_SEED_TAR:-$CACHE_ROOT/hermes-seed-${VERSION}-${OUT_SUFFIX}.tar.xz}"
     if [ ! -f "$SEED_TAR" ]; then
-        bash "$ROOT/scripts/build_seed.sh" "$SEED_TAR" "$VERSION"
+        UV_VERSION="$UV_VERSION" bash "$ROOT/scripts/build_seed.sh" "$SEED_TAR" "$VERSION"
     else
         echo "    复用已有离线种子包: $SEED_TAR ($(du -h "$SEED_TAR" | awk '{print $1}'))"
     fi

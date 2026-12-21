@@ -138,6 +138,18 @@ stop_app() {
     # Clean up any orphaned gateway or update child scoped to this package's VAR_DIR
     pkill -f "$VAR_DIR/hermes-agent" 2>/dev/null || true
     pkill -f "$VAR_DIR/home/installs" 2>/dev/null || true
+    if command -v pgrep >/dev/null 2>&1; then
+        local orphan_wait=0
+        while [ "$orphan_wait" -lt 5 ]; do
+            if ! pgrep -f "$VAR_DIR/hermes-agent" >/dev/null 2>&1 && ! pgrep -f "$VAR_DIR/home/installs" >/dev/null 2>&1; then
+                break
+            fi
+            sleep 1
+            orphan_wait=$((orphan_wait + 1))
+        done
+        pkill -9 -f "$VAR_DIR/hermes-agent" 2>/dev/null || true
+        pkill -9 -f "$VAR_DIR/home/installs" 2>/dev/null || true
+    fi
     return 0
 }
 

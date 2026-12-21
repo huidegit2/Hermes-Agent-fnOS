@@ -5,7 +5,9 @@ import os
 ROOT = Path(__file__).resolve().parent.parent
 PATTERNS = [
     "build.sh",
+    "fnpack.json",
     "scripts/*.sh",
+    "scripts/*.py",
     "tests/*.py",
     "app/server/*.py",
     "app/server/*.html",

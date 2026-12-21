@@ -10,7 +10,8 @@
 set -euo pipefail
 
 OUT_TAR="${1:?Usage: $0 <output_tar_gz> <version>}"
-VERSION="${2:-1.0.6}"
+VERSION="${2:-1.0.8}"
+UV_VERSION="${UV_VERSION:-0.13.5}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CACHE_ROOT="${HERMES_BUILD_CACHE:-$ROOT/.build-cache}"
 
@@ -60,7 +61,7 @@ stage_fetch_cache() {
     fi
 }
 
-stage_fetch_cache "$CACHE_ROOT/uv-0.13.5-x86_64-unknown-linux-gnu.tar.gz" "uv-x86_64-unknown-linux-gnu.tar.gz"
+stage_fetch_cache "$CACHE_ROOT/uv-${UV_VERSION}-x86_64-unknown-linux-gnu.tar.gz" "uv-x86_64-unknown-linux-gnu.tar.gz"
 stage_fetch_cache "$CACHE_ROOT/pm-dl/python.tar.gz" "cpython-3.14.9+20261021-x86_64-unknown-linux-gnu-install_only.tar.gz"
 stage_fetch_cache "$CACHE_ROOT/pm-dl/node.tar.xz" "node-v26.12.1-linux-x64.tar.xz"
 stage_fetch_cache "$CACHE_ROOT/pm-dl/ripgrep.tar.gz" "ripgrep-15.2.0-x86_64-unknown-linux-musl.tar.gz"
@@ -70,10 +71,10 @@ stage_fetch_cache "$CACHE_ROOT/pm-dl/exe.linux-x64-12.15.0.tgz" "exe.linux-x64-1
 stage_fetch_cache "$CACHE_ROOT/pm-dl/pnpm-12.15.0.tgz" "pnpm-12.15.0.tgz"
 
 # Also stage uv binary directly in its slot
-if [ -x "$CACHE_ROOT/uv-0.13.5-x86_64-unknown-linux-gnu/uv" ]; then
-    mkdir -p "$HERMES_RUNTIME_DIR/uv-0.13.5-linux-x64"
-    cp "$CACHE_ROOT/uv-0.13.5-x86_64-unknown-linux-gnu/uv" "$HERMES_RUNTIME_DIR/uv-0.13.5-linux-x64/uv"
-    chmod +x "$HERMES_RUNTIME_DIR/uv-0.13.5-linux-x64/uv"
+if [ -x "$CACHE_ROOT/uv-${UV_VERSION}-x86_64-unknown-linux-gnu/uv" ]; then
+    mkdir -p "$HERMES_RUNTIME_DIR/uv-${UV_VERSION}-linux-x64"
+    cp "$CACHE_ROOT/uv-${UV_VERSION}-x86_64-unknown-linux-gnu/uv" "$HERMES_RUNTIME_DIR/uv-${UV_VERSION}-linux-x64/uv"
+    chmod +x "$HERMES_RUNTIME_DIR/uv-${UV_VERSION}-linux-x64/uv"
 fi
 
 # Extract standalone Python 3.14 as bootstrap interpreter if cached locally

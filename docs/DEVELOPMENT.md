@@ -21,18 +21,21 @@ Hermes-Agent-fnOS/
 │   ├── e2e_offline_test.sh   # 异路径离线解压、重定位、鉴权与 Gateway HTTP 200 端到端测试
 │   ├── fix_lf.py             # 统一清理 BOM 与 CRLF 并修正脚本执行权限
 │   ├── generate_icons.py     # 由官方源图生成飞牛所需的 64x64 / 256x256 PNG
-│   └── sync_upstream.py      # 自动对比并同步上游 Release、install.sh、图标与 uv SHA256
-├── tests/test_supervisor.py  # 单元测试套件
+│   ├── sync_upstream.py      # 自动对比并同步上游 Release、install.sh、图标与 uv SHA256
+│   └── update_fnpack.py      # 校验并按 FnDepot V2 规范自动更新根目录 fnpack.json
+├── tests/                    # 单元测试套件（supervisor、mirror、uninstall、fnpack）
 ├── build.sh                  # 统一构建入口（slim x86 / slim arm / full x86）
+├── fnpack.json               # FnDepot 外部应用源 V2 索引文件
 └── manifest                  # 飞牛应用元数据
 ```
 
 ## 本地构建（Linux / WSL）
 
 ```bash
-# 1. 运行静态与单元测试
+# 1. 运行静态、FnDepot V2 索引校验与单元测试
 python3 scripts/fix_lf.py
-python3 -m unittest -v tests/test_supervisor.py
+python3 scripts/update_fnpack.py --validate
+python3 -m unittest discover -s tests -p 'test_*.py' -v
 
 # 2. 构建 Full x86_64（同时自动产出跨平台静态 webapp-dist-<ver>.tar.gz）
 ./build.sh full x86

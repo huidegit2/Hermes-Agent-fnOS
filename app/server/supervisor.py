@@ -100,8 +100,16 @@ def parse_env_file(path: Path) -> dict[str, str]:
         key, val = line.split("=", 1)
         key = key.strip()
         val = val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-            val = val[1:-1]
+        if val and val[0] in ("'", '"'):
+            try:
+                parts = shlex.split(val, posix=True)
+                if len(parts) == 1:
+                    val = parts[0]
+                elif len(parts) == 0:
+                    val = ""
+            except ValueError:
+                if len(val) >= 2 and val[0] == val[-1]:
+                    val = val[1:-1]
         data[key] = val
     return data
 
@@ -159,6 +167,7 @@ def build_subprocess_env(settings: dict[str, str]) -> dict[str, str]:
     env["XDG_DATA_HOME"] = str(HOME_DIR / ".local" / "share")
     env["XDG_CACHE_HOME"] = str(CACHE_DIR)
     env["TMPDIR"] = str(TMP_DIR)
+    env["HERMES_APP_DIR"] = str(APP_DIR)
     env["HERMES_HOME"] = str(HERMES_HOME)
     env["HERMES_RUNTIME_DIR"] = str(RUNTIME_DIR)
     env["UV_CACHE_DIR"] = str(CACHE_DIR / "uv")
@@ -207,7 +216,7 @@ def build_subprocess_env(settings: dict[str, str]) -> dict[str, str]:
     # Remove inherited index values so clearing a mirror or switching to direct mode works after watchdog exec.
     for key in ("UV_INDEX_URL", "PIP_INDEX_URL"):
         env.pop(key, None)
-    pypi_index = settings.get("HERMES_PYPI_INDEX", "").strip()
+    pypi_index = resolve_pypi_index(settings)
     if pypi_index:
         env["UV_INDEX_URL"] = pypi_index
         env["PIP_INDEX_URL"] = pypi_index
@@ -337,6 +346,19 @@ def preseed_declined_packages(emit) -> None:
     emit("已预设无头 NAS 精简策略（跳过 Chromium 浏览器与桌面控制驱动）")
 
 
+def _safe_extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
+    """Extract tar archives safely without Python 3.12+ DeprecationWarning or path traversal."""
+    dest_resolved = dest.resolve()
+    for member in tf.getmembers():
+        member_path = (dest_resolved / member.name).resolve()
+        if member_path != dest_resolved and dest_resolved not in member_path.parents:
+            raise RuntimeError(f"拒绝解压越界归档条目: {member.name}")
+    if hasattr(tarfile, "tar_filter"):
+        tf.extractall(path=dest, filter="tar")
+    else:
+        tf.extractall(path=dest)
+
+
 def install_bundled_webapp_dist(emit, *, force: bool = False) -> bool:
     """Unpack prebuilt platform-independent static dist-webapp into VAR_DIR/packaged-webapp
     (served via HERMES_WEBAPP_DIST so neither boot nor `hermes update` runs 2 GB Vite on NAS)."""
@@ -362,7 +384,7 @@ def install_bundled_webapp_dist(emit, *, force: bool = False) -> bool:
         shutil.rmtree(PACKAGED_WEBAPP_DIR, ignore_errors=True)
     emit("正在装配内置跨平台预编译 Webapp 静态前端（启用 HERMES_WEBAPP_DIST 免现场编译）...")
     with tarfile.open(WEBAPP_DIST_ARCHIVE, "r:gz") as tf:
-        tf.extractall(path=dest_parent)
+        _safe_extract_tar(tf, dest_parent)
     if (PACKAGED_WEBAPP_DIR / "index.html").is_file():
         patch_webapp_notranslate(PACKAGED_WEBAPP_DIR)
         PACKAGED_WEBAPP_STAMP.write_text(archive_sig + "\n", encoding="utf-8")
@@ -682,7 +704,7 @@ def extract_full_seed(env: dict[str, str], settings: dict[str, str], state: Port
     else:
         mode = "r:xz" if archive.name.endswith(".xz") else "r:gz"
         with tarfile.open(archive, mode) as tf:
-            tf.extractall(path=VAR_DIR)
+            _safe_extract_tar(tf, VAR_DIR)
     state.set_step(1, "正在适配本机数据目录与虚拟环境路径...")
     meta_file = VAR_DIR / ".seed-meta.json"
     if meta_file.is_file():
@@ -1135,8 +1157,7 @@ def make_portal_handler(state: PortalState):
                         return
                     if custom_index:
                         cfg["HERMES_PYPI_INDEX"] = custom_index
-                    elif cfg["HERMES_MIRROR"] != "custom":
-                        cfg["HERMES_PYPI_INDEX"] = ""
+                cfg["HERMES_PYPI_INDEX"] = resolve_pypi_index(cfg)
                 save_env_file(CONFIG_ENV, cfg)
                 with state.lock:
                     state.status = "running"
@@ -1148,7 +1169,11 @@ def make_portal_handler(state: PortalState):
                 return
             if parsed.path == "/api/skip-update":
                 TRIGGER_UPDATE_FILE.unlink(missing_ok=True)
-                state.skip_update = True
+                with state.lock:
+                    state.skip_update = True
+                    state.status = "running"
+                    state.error = ""
+                    state.phase = "已跳过更新，准备启动现有版本..."
                 state.retry_event.set()
                 self._send_json(200, {"ok": True})
                 return
@@ -1192,13 +1217,6 @@ def run_portal_task(mode: str, port: int) -> bool:
                     pass
                 if _SHUTDOWN.is_set():
                     return
-                if state.skip_update and is_hermes_installed():
-                    try:
-                        finalize_configuration(env, settings, state.emit)
-                        state.set_handing_off()
-                        return
-                    except Exception as exc2:
-                        state.set_error(str(exc2))
 
     worker_thread = threading.Thread(target=worker, daemon=True)
     worker_thread.start()
@@ -1278,6 +1296,7 @@ def write_gateway_runtime_env(env: dict[str, str], settings: dict[str, str]) -> 
         "XDG_DATA_HOME",
         "XDG_CACHE_HOME",
         "TMPDIR",
+        "HERMES_APP_DIR",
         "HERMES_HOME",
         "HERMES_RUNTIME_DIR",
         "HERMES_WEBAPP_DIST",

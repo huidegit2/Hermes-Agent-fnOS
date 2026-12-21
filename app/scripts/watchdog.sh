@@ -6,6 +6,7 @@ set -u
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 APP_DIR="${HERMES_APP_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
+export HERMES_APP_DIR="$APP_DIR"
 VAR_DIR="${TRIM_PKGVAR:-/tmp/hermes-agent-fnos}"
 INSTALL_DIR="$VAR_DIR/hermes-agent"
 RUNTIME_ENV="$VAR_DIR/.gateway-runtime.env"

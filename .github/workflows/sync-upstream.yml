@@ -84,7 +84,7 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add manifest CHANGELOG.md README.md build.sh app/server/ app/scripts/install.sh app/scripts/watchdog.sh app/runtime/lowmem/ tests/ assets/ ICON.PNG ICON_256.PNG app/ui/images/ UPSTREAM_LICENSE wizard/ cmd/ .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/sync-upstream.yml scripts/e2e_offline_test.sh scripts/fix_lf.py docs/
+          git add manifest CHANGELOG.md README.md build.sh fnpack.json app/server/ app/scripts/install.sh app/scripts/watchdog.sh app/runtime/lowmem/ tests/ assets/ ICON.PNG ICON_256.PNG app/ui/images/ UPSTREAM_LICENSE wizard/ cmd/ .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/sync-upstream.yml scripts/ docs/
           if ! git diff --cached --quiet; then
             git commit -m "chore: sync upstream Hermes Agent ${TAG}"
             git push origin main

@@ -2,8 +2,6 @@
 """Generate fnOS required PNG icons directly from official upstream Hermes Agent artwork."""
 
 from pathlib import Path
-import struct
-import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC_PNG = ROOT / "assets" / "desktop-icon-dark.png"

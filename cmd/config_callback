@@ -19,15 +19,19 @@ fail_cfg() {
 
 is_valid_port() {
     case "$1" in
-        ''|*[!0-9]*) return 1 ;;
+        ''|0*|*[!0-9]*) return 1 ;;
     esac
     [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]
 }
 
 PORT="${hermes_port:-9120}"
+PORT="${PORT#"${PORT%%[![:space:]]*}"}"
+PORT="${PORT%"${PORT##*[![:space:]]}"}"
 USERNAME="${hermes_username:-admin}"
 PASSWORD="${hermes_password:-}"
 PROXY="${hermes_proxy:-}"
+PROXY="${PROXY#"${PROXY%%[![:space:]]*}"}"
+PROXY="${PROXY%"${PROXY##*[![:space:]]}"}"
 CHANNEL="${hermes_channel:-stable}"
 MIRROR="${hermes_mirror:-direct}"
 PYPI_INDEX="${hermes_pypi_index:-}"
@@ -56,10 +60,20 @@ fi
 if [ -n "$PASSWORD" ] && [ "${#PASSWORD}" -lt 6 ]; then
     fail_cfg "重置后的管理员密码长度不能少于 6 位（如不修改请留空）"
 fi
+if [ -n "$PROXY" ]; then
+    case "$PROXY" in
+        http://*|https://*) ;;
+        *) fail_cfg "HTTP/HTTPS 代理地址必须以 http:// 或 https:// 开头" ;;
+    esac
+    if [ "${#PROXY}" -gt 2048 ]; then
+        fail_cfg "HTTP/HTTPS 代理地址长度不能超过 2048 字符"
+    fi
+fi
 if [ "$CHANNEL" != "stable" ] && [ "$CHANNEL" != "main" ]; then
     CHANNEL="stable"
 fi
 
+umask 077
 python3 - "$VAR_DIR/fnos.env" "$PORT" "$USERNAME" "$PROXY" "$CHANNEL" "$MIRROR" "$PYPI_INDEX" <<'PY'
 import os, shlex, sys
 path, port, user, proxy, channel, mirror, pypi = sys.argv[1:8]
@@ -71,9 +85,11 @@ lines = [
     f"HERMES_PROXY={shlex.quote(proxy.strip())}",
     f"HERMES_USERNAME={shlex.quote(user.strip())}",
 ]
-with open(path, "w", encoding="utf-8") as f:
+tmp = f"{path}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as f:
     f.write("\n".join(lines) + "\n")
-os.chmod(path, 0o600)
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
 PY
 
 if [ -n "$PASSWORD" ]; then

@@ -251,7 +251,7 @@ jobs:
           |---|---|---|---|
           | \`com.hermes.agent-slim-x86_64.fpk\` | 轻量引导版 (~35 MB) | x86_64 | 推荐常规联网 NAS，内置 \`uv\` 与跨平台预编译静态 Webapp，免 NAS 现场编译 |
           | \`com.hermes.agent-slim-arm64.fpk\` | 轻量引导版 (~34 MB) | ARM64 (RK3566/RK3588 等) | 专为 ARM64 飞牛优化，4 GB 内存防 OOM 调优 + 免现场 Vite 编译 |
-          | \`com.hermes.agent-full-x86_64.fpk\` | 全量离线预装版 (~548 MB) | x86_64 | 内网/离线环境免下载依赖，解压即用，联网后同样支持 \`hermes update\` |
+          | \`com.hermes.agent-full-x86_64.fpk\` | 全量离线预装版 (~790 MB) | x86_64 | 内网/离线环境免下载依赖，解压即用，联网后同样支持 \`hermes update\` |
 
           ### 校验值 (SHA-256)
 
@@ -273,4 +273,20 @@ jobs:
             gh release create "$TAG" release-assets/* \
               --title "Hermes Agent fnOS ${TAG}" \
               --notes-file RELEASE_NOTES.md
+          fi
+
+      - name: Update FnDepot V2 fnpack.json on main
+        env:
+          VERSION: ${{ needs.build-full-and-frontend.outputs.version }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git checkout -B main origin/main
+          python3 scripts/update_fnpack.py --version "$VERSION" --assets-dir release-assets --validate
+          if ! git diff --quiet -- fnpack.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add fnpack.json
+            git commit -m "chore(fndepot): register release v${VERSION} in fnpack.json"
+            git push origin main
           fi
