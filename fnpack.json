@@ -27,7 +27,7 @@
       "icon_url": "./ICON_256.PNG",
       "readme_url": "./README.md",
       "bug_report_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/issues",
-      "details_updated_at": "2026-12-21T16:34:24+08:00",
+      "details_updated_at": "2026-12-21T18:09:18+08:00",
       "maintainer": "Nous Research",
       "maintainer_url": "https://github.com/NousResearch/hermes-agent",
       "distributor": "huidegit2",
@@ -65,23 +65,23 @@
           }
         },
         "1.0.8": {
-          "changelog": "自动同步上游 NousResearch/hermes-agent v1.0.8，同步官方 install.sh、图标资源与预编译静态 Webapp 前端，发布 x86_64 与 ARM64 双架构安装包。",
-          "updated_at": "2026-12-21T16:34:24+08:00",
+          "changelog": "自动同步上游 NousResearch/hermes-agent v1.0.8；同步上游官方 install.sh、图标资源与 pm/lock.json 中的 uv 版本校验值；修复引导门户预设 PyPI 镜像传播、skip_update 重试循环、fnos.env 引号解析与原子写入、卸载前孤儿进程清理等问题；适配 FnDepot V2 外部应用源规范（新增根目录 fnpack.json 与自动校验/发布联动）；修复同步上游与强制覆盖构建流程，定时每 6 小时自动追踪上游稳定版并保持与上游版本号一致；自动预编译跨平台静态 Webapp 前端与 x86_64 离线种子并发布双架构 .fpk。",
+          "updated_at": "2026-12-21T18:09:18+08:00",
           "i18n": {
             "en-US": {
-              "changelog": "Synced with upstream NousResearch/hermes-agent v1.0.8, including updated install.sh, official artwork, and prebuilt static Webapp frontend for x86_64 and ARM64."
+              "changelog": "Synced with upstream NousResearch/hermes-agent v1.0.8 for x86_64 and ARM64 fnOS."
             }
           },
           "packages": {
             "x86": {
               "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.0.8/com.hermes.agent-slim-x86_64.fpk",
-              "sha256": "1ab40ccabb7f025587fdcb87abf83f1499a8ef60faa8be204f6316035f41a367",
-              "size": 35821840
+              "sha256": "5ee9044d391feb3ea7be8e17a7115a908ad856523dd11b130ee7c6f58cfca6fb",
+              "size": 35836414
             },
             "arm": {
               "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.0.8/com.hermes.agent-slim-arm64.fpk",
-              "sha256": "79f1c24d21dd17e323ed57019eb234521a07b218d50735a69f9ca98fcec0f9c8",
-              "size": 35417965
+              "sha256": "451cf9aafcabcddcafb87dfcdc00991249cb62f75858ddc0146e6acfb7b031ee",
+              "size": 35433866
             }
           }
         }
