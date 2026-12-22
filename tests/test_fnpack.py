@@ -128,24 +128,24 @@ class TestFnDepotV2Spec(unittest.TestCase):
 
             updated = mod.update_release(
                 td_path / "fnpack.json",
-                "1.0.8.1",
+                "1.0.8-1",
                 assets,
                 updated_at="2026-12-22T10:00:00+08:00",
                 root=td_path,
             )
-            rel = updated["apps"]["com.hermes.agent"]["releases"]["1.0.8.1"]
+            rel = updated["apps"]["com.hermes.agent"]["releases"]["1.0.8-1"]
             self.assertEqual(rel["packages"]["x86"]["size"], len(x86_bytes))
             self.assertEqual(rel["packages"]["x86"]["sha256"], hashlib.sha256(x86_bytes).hexdigest())
             self.assertEqual(rel["packages"]["arm"]["size"], len(arm_bytes))
             self.assertEqual(rel["packages"]["arm"]["sha256"], hashlib.sha256(arm_bytes).hexdigest())
-            self.assertEqual(list(updated["apps"]["com.hermes.agent"]["releases"].keys())[-1], "1.0.8.1")
+            self.assertEqual(list(updated["apps"]["com.hermes.agent"]["releases"].keys())[-1], "1.0.8-1")
             self.assertEqual(updated["apps"]["com.hermes.agent"]["details_updated_at"], "2026-12-22T10:00:00+08:00")
             self.assertEqual(mod.validate_fnpack_file(td_path / "fnpack.json", root=td_path), [])
 
             # Immutability: modifying an existing version without --allow-overwrite must fail
             (assets / "com.hermes.agent-slim-x86_64.fpk").write_bytes(b"mutated-x86-fpk")
             with self.assertRaises(RuntimeError):
-                mod.update_release(td_path / "fnpack.json", "1.0.8.1", assets, root=td_path)
+                mod.update_release(td_path / "fnpack.json", "1.0.8-1", assets, root=td_path)
 
 
 if __name__ == "__main__":

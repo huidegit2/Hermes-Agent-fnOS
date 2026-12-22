@@ -28,7 +28,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parent.parent
 UPSTREAM_REPO = "NousResearch/hermes-agent"
 SEMVER_RE = re.compile(r"^v?(\d+\.\d+\.\d+)$")
-LOCAL_VER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$")
+LOCAL_VER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-(\d+))?$")
 
 
 def http_get(url: str) -> bytes:

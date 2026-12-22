@@ -80,7 +80,7 @@ jobs:
           if [[ "$REQ" == v* ]]; then
             REQ="${REQ#v}"
           fi
-          if ! [[ "$REQ" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+          if ! [[ "$REQ" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
             echo "Invalid version: $REQ" >&2
             exit 1
           fi
@@ -248,7 +248,7 @@ jobs:
             SIGN_NOTE="已使用飞牛开发者证书签名"
           fi
 
-          UPSTREAM_VERSION="$(printf '%s' "$VERSION" | cut -d. -f1-3)"
+          UPSTREAM_VERSION="${VERSION%%-*}"
           cat > RELEASE_NOTES.md <<EOF
           ## Hermes Agent for 飞牛 fnOS v${VERSION}（纯原生应用版）
 

@@ -11,7 +11,7 @@ set -euo pipefail
 
 OUT_TAR="${1:?Usage: $0 <output_tar_gz> <version>}"
 VERSION="${2:-1.0.8}"
-UPSTREAM_VERSION="$(printf '%s' "$VERSION" | cut -d. -f1-3)"
+UPSTREAM_VERSION="${VERSION%%-*}"
 UV_VERSION="${UV_VERSION:-0.13.5}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CACHE_ROOT="${HERMES_BUILD_CACHE:-$ROOT/.build-cache}"
