@@ -1,5 +1,12 @@
 # 更新日志 (CHANGELOG)
 
+## [1.0.8-2] - 2026-12-22
+
+- 针对低功耗 ARM64 飞牛（如 RK3566）优化前后端建立连接速度：
+  - 为 `GET /api/status` 增加按登录态与 Host 隔离的 4 秒 TTL 缓存及并发单飞合并（Single-Flight），避免前端每秒轮询反复触发 YAML/SQLite/进程扫描把 Python GIL 与单核 CPU 打满（实测单次 `/api/status` 从 2.3–8.4 秒降至毫秒级，同时消除对 WebSocket `/api/ws` 握手的阻塞）；发生配置/认证写操作时立即失效缓存
+  - 在无头 NAS 上对 Chromium 浏览器路径扫描（`real_profile_blocker`）增加 5 分钟缓存
+  - 在 Web 服务加载后后台预热 `tui_gateway.ws`，消除浏览器首次建立 WebSocket 连接时的冷导入卡顿
+
 ## [1.0.8-1] - 2026-12-22
 
 - 基于上游 [NousResearch/hermes-agent v1.0.8](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.8) 发布 fnOS 性能优化版

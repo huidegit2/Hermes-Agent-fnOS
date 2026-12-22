@@ -9,11 +9,14 @@ source files and survives `hermes update`.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.abc
 import importlib.util
 import os
 from pathlib import Path
 import sys
+import threading
+import time
 import zlib
 
 _PRECOMPRESS_MIMES: dict[str, str] = {
@@ -61,6 +64,10 @@ _STATIC_CACHE = b"public, max-age=604800"
 _GZIP_MIN_BYTES = 1024
 _GZIP_LEVEL = 4
 _CHUNK_SIZE = 65536
+_STATUS_CACHE_TTL_S = float(os.environ.get("HERMES_FNOS_STATUS_CACHE_TTL", "4.0") or "4.0")
+_STATUS_CACHE_MAX_ENTRIES = 16
+_BROWSER_PROBE_TTL_S = 300.0
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
 def _get_header(headers: list[tuple[bytes, bytes]], name: bytes) -> bytes:
@@ -157,11 +164,103 @@ def _resolve_precompressed_asset(web_dist: Path, path: str) -> tuple[Path, str] 
 
 
 class FnOSWebPerfMiddleware:
-    """ASGI middleware: zero-CPU precompressed /assets/*.gz, static Cache-Control, and dynamic GZip."""
+    """ASGI middleware: zero-CPU precompressed /assets/*.gz, static Cache-Control, dynamic GZip,
+    and auth-scoped single-flight TTL caching for /api/status to prevent GIL starvation on ARM64 NAS."""
 
     def __init__(self, app, fastapi_app=None) -> None:
         self.app = app
         self.fastapi_app = fastapi_app
+        # key -> (monotonic_expires_at, headers_without_encoding, raw_body)
+        self._status_cache: dict[tuple[str, bytes, str], tuple[float, list[tuple[bytes, bytes]], bytes]] = {}
+        self._status_inflight: dict[tuple[str, bytes, str], asyncio.Event] = {}
+
+    def _status_cache_key(self, scope, req_headers: list[tuple[bytes, bytes]]) -> tuple[str, bytes, str]:
+        # Scope strictly by auth credentials + Host so signed-out and signed-in / loopback vs LAN
+        # callers can never share cached status projections.
+        h = hashlib.sha256()
+        for hdr_name in (b"cookie", b"authorization", b"x-hermes-session-token", b"host", b"x-forwarded-host"):
+            h.update(hdr_name)
+            h.update(b":")
+            h.update(_get_header(req_headers, hdr_name))
+            h.update(b"\n")
+        return (scope.get("path", ""), bytes(scope.get("query_string") or b""), h.hexdigest())
+
+    def _invalidate_status_cache(self) -> None:
+        self._status_cache.clear()
+
+    async def _send_cached_status(
+        self,
+        send,
+        headers: list[tuple[bytes, bytes]],
+        body: bytes,
+        *,
+        method: str,
+        wants_gzip: bool,
+    ) -> None:
+        out_headers = [kv for kv in headers if kv[0].lower() not in (b"content-length", b"content-encoding")]
+        out_body = body
+        if wants_gzip and method == "GET" and len(body) >= _GZIP_MIN_BYTES:
+            comp = zlib.compressobj(level=_GZIP_LEVEL, method=zlib.DEFLATED, wbits=16 + zlib.MAX_WBITS)
+            out_body = comp.compress(body) + comp.flush()
+            out_headers.append((b"content-encoding", b"gzip"))
+            out_headers = _append_vary_accept_encoding(out_headers)
+        out_headers.append((b"content-length", str(len(out_body)).encode("ascii")))
+        await send({"type": "http.response.start", "status": 200, "headers": out_headers})
+        await send({"type": "http.response.body", "body": b"" if method == "HEAD" else out_body, "more_body": False})
+
+    async def _handle_cached_status(self, scope, receive, send, req_headers: list[tuple[bytes, bytes]], *, method: str, wants_gzip: bool) -> None:
+        key = self._status_cache_key(scope, req_headers)
+        now = time.monotonic()
+        cached = self._status_cache.get(key)
+        if cached is not None and cached[0] > now:
+            await self._send_cached_status(send, cached[1], cached[2], method=method, wants_gzip=wants_gzip)
+            return
+
+        # Single-flight coalescing: concurrent /api/status polls wait on one backend probe instead
+        # of piling up worker threads and starving the Python GIL on RK3566.
+        inflight = self._status_inflight.get(key)
+        if inflight is not None:
+            try:
+                await asyncio.wait_for(inflight.wait(), timeout=15.0)
+            except TimeoutError:
+                pass
+            cached = self._status_cache.get(key)
+            if cached is not None and cached[0] > time.monotonic():
+                await self._send_cached_status(send, cached[1], cached[2], method=method, wants_gzip=wants_gzip)
+                return
+
+        done = asyncio.Event()
+        self._status_inflight[key] = done
+        captured_status = 0
+        captured_headers: list[tuple[bytes, bytes]] = []
+        captured_chunks: list[bytes] = []
+
+        async def capture_send(message: dict) -> None:
+            nonlocal captured_status, captured_headers
+            mtype = message.get("type")
+            if mtype == "http.response.start":
+                captured_status = int(message.get("status", 200))
+                captured_headers = list(message.get("headers") or [])
+            elif mtype == "http.response.body":
+                chunk = message.get("body", b"") or b""
+                if chunk:
+                    captured_chunks.append(chunk)
+
+        try:
+            await self.app(scope, receive, capture_send)
+            raw_body = b"".join(captured_chunks)
+            if captured_status == 200 and not _has_header(captured_headers, b"content-encoding"):
+                if len(self._status_cache) >= _STATUS_CACHE_MAX_ENTRIES:
+                    self._status_cache.clear()
+                self._status_cache[key] = (time.monotonic() + _STATUS_CACHE_TTL_S, captured_headers, raw_body)
+                await self._send_cached_status(send, captured_headers, raw_body, method=method, wants_gzip=wants_gzip)
+            else:
+                await send({"type": "http.response.start", "status": captured_status or 500, "headers": captured_headers})
+                await send({"type": "http.response.body", "body": raw_body, "more_body": False})
+        finally:
+            if self._status_inflight.get(key) is done:
+                self._status_inflight.pop(key, None)
+            done.set()
 
     def _web_dist(self) -> Path | None:
         if self.fastapi_app is not None:
@@ -217,6 +316,15 @@ class FnOSWebPerfMiddleware:
         path = scope.get("path", "")
         req_headers = list(scope.get("headers") or [])
         wants_gzip = _accepts_gzip(req_headers)
+
+        # Mutating API/auth calls invalidate cached /api/status immediately so state changes reflect live.
+        if method in _MUTATING_METHODS and (path.startswith("/api/") or path.startswith("/auth/")):
+            self._invalidate_status_cache()
+
+        # Single-flight TTL cache for /api/status (avoids 2.5-8s GIL-heavy polls starving WS handshake).
+        if path == "/api/status" and method in ("GET", "HEAD") and _STATUS_CACHE_TTL_S > 0:
+            await self._handle_cached_status(scope, receive, send, req_headers, method=method, wants_gzip=wants_gzip)
+            return
 
         # Fast-path: zero-CPU precompressed hashed /assets/*.gz (skip CSS when proxy prefix rewrite applies).
         if (
@@ -322,12 +430,59 @@ class FnOSWebPerfMiddleware:
         await self.app(scope, receive, send_wrapper)
 
 
+def _patch_status_helpers() -> None:
+    """Cache slow headless-invariant probes (like Chromium browser scanning) on ARM64 NAS."""
+    try:
+        from hermes_cli.web_routers import status as status_router
+    except Exception:
+        return
+    orig_blocker = getattr(status_router, "real_profile_blocker", None)
+    if not callable(orig_blocker) or getattr(orig_blocker, "_fnos_cached", False):
+        return
+    cache: dict[str, object] = {"ts": 0.0, "val": None, "set": False}
+    lock = threading.Lock()
+
+    def _cached_real_profile_blocker(*args, **kwargs):
+        if args or kwargs:
+            return orig_blocker(*args, **kwargs)
+        now = time.monotonic()
+        if cache["set"] and (now - float(cache["ts"])) < _BROWSER_PROBE_TTL_S:
+            return cache["val"]
+        with lock:
+            now = time.monotonic()
+            if cache["set"] and (now - float(cache["ts"])) < _BROWSER_PROBE_TTL_S:
+                return cache["val"]
+            val = orig_blocker()
+            cache["val"] = val
+            cache["ts"] = time.monotonic()
+            cache["set"] = True
+            return val
+
+    _cached_real_profile_blocker._fnos_cached = True
+    status_router.real_profile_blocker = _cached_real_profile_blocker
+
+
+def _prewarm_ws_module_background() -> None:
+    """Pre-import tui_gateway.ws in a daemon thread so the first browser /api/ws connect doesn't stall."""
+    def _load() -> None:
+        try:
+            time.sleep(1.0)
+            if "tui_gateway.ws" not in sys.modules:
+                importlib.import_module("tui_gateway.ws")
+        except Exception:
+            pass
+
+    threading.Thread(target=_load, name="hermes-fnos-ws-prewarm", daemon=True).start()
+
+
 def attach_perf_middleware(fastapi_app) -> bool:
     """Idempotently attach FnOSWebPerfMiddleware to a FastAPI app."""
     if getattr(fastapi_app.state, "_fnos_web_perf_attached", False):
         return False
     fastapi_app.add_middleware(FnOSWebPerfMiddleware, fastapi_app=fastapi_app)
     fastapi_app.state._fnos_web_perf_attached = True
+    _patch_status_helpers()
+    _prewarm_ws_module_background()
     return True
 
 

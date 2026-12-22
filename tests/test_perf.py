@@ -215,6 +215,55 @@ class TestPortalPerf(unittest.TestCase):
             asyncio.run(run_ws())
             self.assertEqual(ws_msgs, [{"type": "websocket.accept"}])
 
+    def test_status_singleflight_ttl_cache_auth_isolation_and_invalidation(self) -> None:
+        perf = load_module("hermes_fnos_perf_status_test", PERF_PATH)
+        calls: list[bytes] = []
+
+        async def inner_app(scope, receive, send):
+            hdrs = dict((k.lower(), v) for k, v in scope.get("headers") or [])
+            cookie = hdrs.get(b"cookie", b"")
+            if scope["method"] == "POST":
+                await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]})
+                await send({"type": "http.response.body", "body": b'{"saved":true}', "more_body": False})
+                return
+            calls.append(cookie)
+            await asyncio.sleep(0.05)
+            payload = (f'{{"auth":"{cookie.decode()}","pad":"' + ("x" * 1200) + '"}').encode("utf-8")
+            await send({
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"application/json")],
+            })
+            await send({"type": "http.response.body", "body": payload, "more_body": False})
+
+        mw = perf.FnOSWebPerfMiddleware(inner_app)
+
+        async def scenario():
+            # Three concurrent /api/status polls with same cookie coalesce into ONE backend call.
+            r1, r2, r3 = await asyncio.gather(
+                call_asgi(mw, "GET", "/api/status", [(b"cookie", b"sid=alice"), (b"accept-encoding", b"gzip")]),
+                call_asgi(mw, "GET", "/api/status", [(b"cookie", b"sid=alice"), (b"accept-encoding", b"gzip")]),
+                call_asgi(mw, "GET", "/api/status", [(b"cookie", b"sid=alice"), (b"accept-encoding", b"gzip")]),
+            )
+            self.assertEqual(len(calls), 1)
+            for st, hdrs, body in (r1, r2, r3):
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs[b"content-encoding"], b"gzip")
+                self.assertIn(b'"auth":"sid=alice"', gzip.decompress(body))
+
+            # Signed-out caller MUST NOT receive Alice's cached status response.
+            st_anon, _, body_anon = await call_asgi(mw, "GET", "/api/status", [(b"accept-encoding", b"gzip")])
+            self.assertEqual(st_anon, 200)
+            self.assertIn(b'"auth":""', gzip.decompress(body_anon))
+            self.assertEqual(len(calls), 2)
+
+            # Mutating API request invalidates cached /api/status immediately.
+            await call_asgi(mw, "POST", "/api/config", [(b"cookie", b"sid=alice")])
+            await call_asgi(mw, "GET", "/api/status", [(b"cookie", b"sid=alice")])
+            self.assertEqual(len(calls), 3)
+
+        asyncio.run(scenario())
+
 
 def os_urandom_like(n: int) -> bytes:
     """Deterministic incompressible pseudo-random bytes for testing precompression skip logic."""
