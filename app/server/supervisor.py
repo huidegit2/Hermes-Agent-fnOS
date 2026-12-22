@@ -245,17 +245,62 @@ _I18N_GUARD_MARKER = 'id="hermes-fnos-i18n-guard"'
 _I18N_GUARD_SCRIPT = """<script id="hermes-fnos-i18n-guard">(function(){try{var K="hermes.fnos.display.language";function defLang(){var n=(navigator.language||"").toLowerCase();if(n.indexOf("zh-tw")===0||n.indexOf("zh-hk")===0||n.indexOf("zh-mo")===0||n.indexOf("zh-hant")===0)return"zh-hant";if(n.indexOf("zh")===0)return"zh";return"zh"}function readLocal(){try{var v=localStorage.getItem(K);return v&&v.trim()?v.trim():""}catch(e){return""}}function writeLocal(v){try{if(typeof v==="string"&&v.trim())localStorage.setItem(K,v.trim())}catch(e){}}var origFetch=window.fetch;if(typeof origFetch!=="function")return;window.fetch=function(input,init){var url="";try{url=typeof input==="string"?input:(input&&typeof input.url==="string"?input.url:String(input||""))}catch(e){}var method=((init&&init.method)||(input&&input.method)||"GET").toUpperCase();var isCfg=url.indexOf("/api/config")!==-1&&(url.indexOf("/api/config/")===-1);if(isCfg&&method==="PUT"&&init&&typeof init.body==="string"){try{var body=JSON.parse(init.body);var lang=body&&body.config&&body.config.display&&body.config.display.language;if(typeof lang==="string"&&lang.trim())writeLocal(lang)}catch(e){}}var p=origFetch.apply(this,arguments);if(isCfg&&method==="GET"&&url.indexOf("include_defaults=false")!==-1){return p.then(function(resp){if(!resp||!resp.ok)return resp;return resp.clone().json().then(function(data){if(!data||typeof data!=="object")return resp;var cur=data.display&&typeof data.display==="object"?data.display.language:"";if(typeof cur==="string"&&cur.trim()){writeLocal(cur);return resp}var chosen=readLocal()||defLang();var nextDisplay=Object.assign({},data.display&&typeof data.display==="object"?data.display:{},{language:chosen});var nextData=Object.assign({},data,{display:nextDisplay});var hdrs=new Headers(resp.headers);hdrs.delete("content-length");hdrs.set("content-type","application/json; charset=utf-8");return new Response(JSON.stringify(nextData),{status:resp.status,statusText:resp.statusText,headers:hdrs})}).catch(function(){return resp})})}return p}}catch(e){}})();</script>"""
 
 
+_MODULEPRELOAD_MARKER = 'data-hermes-fnos-preload="1"'
+_MODULEPRELOAD_PREFIXES: tuple[str, ...] = (
+    "main-",
+    "browser-transport-",
+    "vendor-react-",
+    "sdk-",
+)
+
+
+def _select_modulepreload_assets(dist_dir: Path, html_text: str) -> list[str]:
+    """Select core boot JS chunks under dist-webapp/assets for <link rel="modulepreload">.
+
+    Breaks the serial waterfall where entry.js waits for GET /api/ui-preferences before
+    dynamically importing main-*.js and browser-transport-*.js (~7 MB combined).
+    """
+    assets_dir = dist_dir / "assets"
+    if not assets_dir.is_dir():
+        return []
+    candidates: dict[str, list[str]] = {p: [] for p in _MODULEPRELOAD_PREFIXES}
+    try:
+        for entry in sorted(assets_dir.iterdir(), key=lambda p: p.name):
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            name = entry.name
+            if not name.endswith(".js"):
+                continue
+            for prefix in _MODULEPRELOAD_PREFIXES:
+                if name.startswith(prefix):
+                    candidates[prefix].append(name)
+                    break
+    except OSError:
+        return []
+    selected: list[str] = []
+    for prefix in _MODULEPRELOAD_PREFIXES:
+        for name in candidates[prefix]:
+            if name in html_text:
+                continue
+            selected.append(name)
+            if len(selected) >= 6:
+                return selected
+    return selected
+
+
 def patch_webapp_notranslate(dist_dir: Path) -> bool:
     """Patch Webapp index.html for fnOS:
     1) Prevent browser auto-translate extensions from mutating React 19 text nodes (insertBefore crash).
     2) Inject lightweight i18n guard so Webapp defaults to Simplified Chinese and persists language
        switches across browser refreshes even when behind reverse proxies or cold-start races.
+    3) Inject <link rel="modulepreload"> for core JS chunks (main, browser-transport, vendor-react, sdk)
+       so the browser downloads them in parallel with entry.js and /api/ui-preferences.
     """
     index_html = dist_dir / "index.html"
     if not index_html.is_file():
         return False
-    text = index_html.read_text(encoding="utf-8", errors="replace")
-    changed = False
+    orig_text = index_html.read_text(encoding="utf-8", errors="replace")
+    text = orig_text
     if 'name="google" content="notranslate"' not in text:
         text = re.sub(
             r"(<head[^>]*>)",
@@ -264,7 +309,6 @@ def patch_webapp_notranslate(dist_dir: Path) -> bool:
             count=1,
             flags=re.IGNORECASE,
         )
-        changed = True
     if _I18N_GUARD_MARKER not in text:
         text = re.sub(
             r"(<head[^>]*>)",
@@ -273,7 +317,6 @@ def patch_webapp_notranslate(dist_dir: Path) -> bool:
             count=1,
             flags=re.IGNORECASE,
         )
-        changed = True
     if 'translate="no"' not in text:
         text = re.sub(
             r"<html\b([^>]*)>",
@@ -282,10 +325,35 @@ def patch_webapp_notranslate(dist_dir: Path) -> bool:
             count=1,
             flags=re.IGNORECASE,
         )
-        changed = True
-    if changed:
+
+    # Refresh modulepreload links cleanly on every upgrade / hermes update so hashes never go stale.
+    cleaned_text = re.sub(
+        r'[ \t]*<link\b[^>]*data-hermes-fnos-preload="1"[^>]*>\r?\n?',
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    preload_names = _select_modulepreload_assets(dist_dir, cleaned_text)
+    if preload_names and re.search(r"</head>", cleaned_text, flags=re.IGNORECASE):
+        asset_prefix = "./assets/" if "./assets/" in cleaned_text else "/assets/"
+        preload_block = "\n".join(
+            f'<link rel="modulepreload" crossorigin href="{asset_prefix}{name}" {_MODULEPRELOAD_MARKER}>'
+            for name in preload_names
+        )
+        text = re.sub(
+            r"(</head>)",
+            lambda m: preload_block + "\n" + m.group(1),
+            cleaned_text,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+    else:
+        text = cleaned_text
+
+    if text != orig_text:
         index_html.write_text(text, encoding="utf-8")
-    return changed
+        return True
+    return False
 
 
 def is_hermes_cli_installed(env: dict[str, str] | None = None) -> bool:
@@ -362,46 +430,48 @@ def _safe_extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
 
 _PRECOMPRESS_EXTS = frozenset({".js", ".mjs", ".css", ".svg", ".ttf", ".otf", ".json", ".wasm"})
 _PRECOMPRESS_MIN_BYTES = 1024
+_PRECOMPRESS_SUBDIRS = ("assets", "fonts", "fonts-terminal", "ds-assets")
 
 
 def precompress_webapp_dist(dist_dir: Path, emit) -> int:
-    """Create .gz sidecars for hashed static assets under dist-webapp/assets once per upgrade.
+    """Create level-9 .gz sidecars for static assets & fonts under dist-webapp once per upgrade.
 
     Served directly by _hermes_fnos_perf with zero runtime CPU cost on low-power ARM64 NAS devices.
     """
-    assets_dir = dist_dir / "assets"
-    if not assets_dir.is_dir():
-        return 0
     created = 0
-    for root_str, _, filenames in os.walk(assets_dir, followlinks=False):
-        root_path = Path(root_str)
-        for name in filenames:
-            p = root_path / name
-            if p.is_symlink() or p.suffix.lower() not in _PRECOMPRESS_EXTS:
-                continue
-            try:
-                st = p.stat()
-            except OSError:
-                continue
-            if st.st_size < _PRECOMPRESS_MIN_BYTES:
-                continue
-            gz_path = p.with_name(p.name + ".gz")
-            try:
-                if gz_path.is_file() and gz_path.stat().st_mtime >= st.st_mtime:
+    for sub in _PRECOMPRESS_SUBDIRS:
+        sub_dir = dist_dir / sub
+        if not sub_dir.is_dir():
+            continue
+        for root_str, _, filenames in os.walk(sub_dir, followlinks=False):
+            root_path = Path(root_str)
+            for name in filenames:
+                p = root_path / name
+                if p.is_symlink() or p.suffix.lower() not in _PRECOMPRESS_EXTS:
                     continue
-                raw = p.read_bytes()
-                compressed = gzip.compress(raw, compresslevel=6)
-                if len(compressed) >= int(len(raw) * 0.92):
-                    gz_path.unlink(missing_ok=True)
+                try:
+                    st = p.stat()
+                except OSError:
                     continue
-                tmp = p.with_name(p.name + ".gz.tmp")
-                tmp.write_bytes(compressed)
-                tmp.replace(gz_path)
-                created += 1
-            except OSError:
-                continue
+                if st.st_size < _PRECOMPRESS_MIN_BYTES:
+                    continue
+                gz_path = p.with_name(p.name + ".gz")
+                try:
+                    if gz_path.is_file() and gz_path.stat().st_mtime >= st.st_mtime:
+                        continue
+                    raw = p.read_bytes()
+                    compressed = gzip.compress(raw, compresslevel=9)
+                    if len(compressed) >= int(len(raw) * 0.92):
+                        gz_path.unlink(missing_ok=True)
+                        continue
+                    tmp = p.with_name(p.name + ".gz.tmp")
+                    tmp.write_bytes(compressed)
+                    tmp.replace(gz_path)
+                    created += 1
+                except OSError:
+                    continue
     if created:
-        emit(f"已预压缩 {created} 个静态前端资源 (.gz)，Web 端加载将零 CPU 压缩直出")
+        emit(f"已预压缩 {created} 个静态前端与字体资源 (.gz L9)，Web 端加载将零 CPU 压缩直出")
     return created
 
 
@@ -1349,6 +1419,14 @@ def write_gateway_runtime_env(env: dict[str, str], settings: dict[str, str]) -> 
         "HERMES_RUNTIME_DIR",
         "HERMES_WEBAPP_DIST",
         "HERMES_FNOS_LOWMEM",
+        "HERMES_FNOS_WEB_PERF",
+        "HERMES_FNOS_WS_DEFLATE",
+        "HERMES_FNOS_KEEPALIVE_S",
+        "HERMES_FNOS_BROWSER_SCAN",
+        "HERMES_FNOS_UVLOOP",
+        "HERMES_FNOS_STATUS_CACHE_TTL",
+        "HERMES_FNOS_BOOT_CACHE_TTL",
+        "HERMES_FNOS_STATIC_MEM_MB",
         "UV_INDEX_URL",
         "PIP_INDEX_URL",
         "UV_NO_CONFIG",

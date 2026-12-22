@@ -1,5 +1,15 @@
 # 更新日志 (CHANGELOG)
 
+## [1.0.8-3] - 2026-12-22
+
+- 前端首屏加载与前后端建连极限优化（面向低功耗 ARM64 飞牛 NAS，零上游源码修改，支持 `hermes update` 持久保留）：
+  - 在 `dist-webapp/index.html` 自动注入核心 JS（`main`、`browser-transport`、`vendor-react`、`sdk`）的 `<link rel="modulepreload">`，打破 `entry.js → /api/ui-preferences → import('./main')` 串行瀑布流，并在更新后自动刷新资源哈希
+  - 静态资源预压缩升级为 `gzip level 9` 并覆盖 `/fonts/`、`/fonts-terminal/`、`/ds-assets/` 字体与资产；新增有界内存热缓存（默认上限 8 MiB，按 `mtime_ns + size` 校验防过期）与 512 KiB 大块读取，直连即可做到核心静态包 0 磁盘读、0 线程切换、0 CPU 压缩
+  - 无头飞牛默认永久短路 Chromium 浏览器扫描（`real_profile_blocker` 0 ms 直接返回，保留 `HERMES_FNOS_BROWSER_SCAN=1` 开关）
+  - 扩展首屏只读接口缓存至 `/api/ui-preferences`、`/api/config`、`/api/models`、`/api/skills`、`/api/dashboard/plugins`、`/api/dashboard/themes` 等，直接缓存预压 gzip 字节，支持 `config.yaml`/`.env` `mtime` 实时校验、禁止缓存含 `Set-Cookie` 响应，并在任意写请求后立即失效
+  - 局域网默认关闭 `ws_per_message_deflate`（免除每帧流式 token 的事件循环同步 zlib 开销，保留 `HERMES_FNOS_WS_DEFLATE=1` 给公网弱网场景），拉长 HTTP `timeout_keep_alive` 至 60 秒减少重复 TCP 握手，并在可用时启用 `uvloop` C 事件循环
+  - 扩大启动后后台预热范围至 `tui_gateway.ws`、`hermes_cli.mcp_startup` 与 `load_config()`，消除首次 WebSocket 连接的冷模块导入延迟
+
 ## [1.0.8-2] - 2026-12-22
 
 - 针对低功耗 ARM64 飞牛（如 RK3566）优化前后端建立连接速度：
