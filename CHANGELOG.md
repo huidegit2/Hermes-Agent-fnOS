@@ -1,5 +1,15 @@
 # 更新日志 (CHANGELOG)
 
+## [1.0.8-4] - 2026-12-22
+
+- 模型设置与全设置页加载加速 + 4 GB ARM64 内存深度瘦身（零上游源码修改，支持 `hermes update` 持久保留）：
+  - **模型设置 8 个真实重接口全面纳入预压 gzip + Single-Flight 内存缓存**：覆盖 `/api/model/options`（60 秒，`?refresh=1` 点“刷新模型”自动穿透刷新）、`/api/model/info`、`/api/providers/oauth`、`/api/model/auxiliary`、`/api/model/moa`、`/api/delegation/routing`、`/api/local-models/status`、`/api/local-models/hardware`，并同步校验 `config.yaml` / `.env` / `auth.json` `mtime` 与写请求实时失效
+  - **收紧 `/api/model/info` 实时网络探测阻塞**：将单次探测超时从 5 秒压至 2 秒（可配 `HERMES_FNOS_MODEL_PROBE_BUDGET_S`），并按 `(model, base_url, provider, profile)` 记忆探测结果 10 分钟，避免慢速中转/外网拖死模型设置页
+  - **全设置页顺手提速**：新增 `/api/config/defaults`、`/api/config/schema`、`/api/config/issues`、`/api/env`、`/api/profiles`、`/api/tools/terminal/backends`、`/api/tools/toolsets`、`/api/tools/computer-use/status`、`/api/messaging/platforms`、`/api/mcp/servers`、`/api/audio/voice-config` 等只读设置接口的写失效压缩缓存；在 `index.html` 对 `settings-general-*.js` 注入低优先级闲时 `<link rel="prefetch">`
+  - **内存瘦身与防 Swap 抖动**：
+    - 在 `sitecustomize.py` 中新增 `agent.models_dev._models_dev_cache` 闲置自动驱逐（默认闲置 5 分钟清空 ~50–70 MiB 内存字典，本地磁盘缓存保持完整），配合 `gc.set_threshold(500, 8, 8)` 与 `malloc_trim(0)` 及时归还 Linux 内核内存
+    - 读取缓存改为仅存预压 gzip 字节（约省 80% 缓存内存），禁用无用的 FastAPI OpenAPI/Swagger Schema 生成，并在大目录接口响应后触发防抖 `malloc_trim(0)`；静态热缓存默认上限微调至 `6 MiB`
+
 ## [1.0.8-3] - 2026-12-22
 
 - 前端首屏加载与前后端建连极限优化（面向低功耗 ARM64 飞牛 NAS，零上游源码修改，支持 `hermes update` 持久保留）：

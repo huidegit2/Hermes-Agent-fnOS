@@ -252,18 +252,24 @@ _MODULEPRELOAD_PREFIXES: tuple[str, ...] = (
     "vendor-react-",
     "sdk-",
 )
+_PREFETCH_PREFIXES: tuple[str, ...] = (
+    "settings-general-",
+)
 
 
-def _select_modulepreload_assets(dist_dir: Path, html_text: str) -> list[str]:
-    """Select core boot JS chunks under dist-webapp/assets for <link rel="modulepreload">.
+def _select_modulepreload_assets(dist_dir: Path, html_text: str) -> tuple[list[str], list[str]]:
+    """Select core boot JS chunks for <link rel="modulepreload"> and Settings chunk for
+    low-priority idle <link rel="prefetch"> under dist-webapp/assets.
 
     Breaks the serial waterfall where entry.js waits for GET /api/ui-preferences before
-    dynamically importing main-*.js and browser-transport-*.js (~7 MB combined).
+    dynamically importing main-*.js and browser-transport-*.js (~7 MB combined), while
+    warming Settings JS in the background at idle priority without contending with first paint.
     """
     assets_dir = dist_dir / "assets"
     if not assets_dir.is_dir():
-        return []
-    candidates: dict[str, list[str]] = {p: [] for p in _MODULEPRELOAD_PREFIXES}
+        return [], []
+    preload_buckets: dict[str, list[str]] = {p: [] for p in _MODULEPRELOAD_PREFIXES}
+    prefetch_buckets: dict[str, list[str]] = {p: [] for p in _PREFETCH_PREFIXES}
     try:
         for entry in sorted(assets_dir.iterdir(), key=lambda p: p.name):
             if not entry.is_file() or entry.is_symlink():
@@ -271,21 +277,38 @@ def _select_modulepreload_assets(dist_dir: Path, html_text: str) -> list[str]:
             name = entry.name
             if not name.endswith(".js"):
                 continue
+            matched = False
             for prefix in _MODULEPRELOAD_PREFIXES:
                 if name.startswith(prefix):
-                    candidates[prefix].append(name)
+                    preload_buckets[prefix].append(name)
+                    matched = True
                     break
+            if not matched:
+                for prefix in _PREFETCH_PREFIXES:
+                    if name.startswith(prefix):
+                        prefetch_buckets[prefix].append(name)
+                        break
     except OSError:
-        return []
-    selected: list[str] = []
+        return [], []
+    preloads: list[str] = []
     for prefix in _MODULEPRELOAD_PREFIXES:
-        for name in candidates[prefix]:
+        for name in preload_buckets[prefix]:
             if name in html_text:
                 continue
-            selected.append(name)
-            if len(selected) >= 6:
-                return selected
-    return selected
+            preloads.append(name)
+            if len(preloads) >= 6:
+                break
+        if len(preloads) >= 6:
+            break
+    prefetches: list[str] = []
+    for prefix in _PREFETCH_PREFIXES:
+        for name in prefetch_buckets[prefix]:
+            if name in html_text or name in preloads:
+                continue
+            prefetches.append(name)
+            if len(prefetches) >= 3:
+                break
+    return preloads, prefetches
 
 
 def patch_webapp_notranslate(dist_dir: Path) -> bool:
@@ -333,13 +356,18 @@ def patch_webapp_notranslate(dist_dir: Path) -> bool:
         text,
         flags=re.IGNORECASE,
     )
-    preload_names = _select_modulepreload_assets(dist_dir, cleaned_text)
-    if preload_names and re.search(r"</head>", cleaned_text, flags=re.IGNORECASE):
+    preload_names, prefetch_names = _select_modulepreload_assets(dist_dir, cleaned_text)
+    if (preload_names or prefetch_names) and re.search(r"</head>", cleaned_text, flags=re.IGNORECASE):
         asset_prefix = "./assets/" if "./assets/" in cleaned_text else "/assets/"
-        preload_block = "\n".join(
+        hint_lines = [
             f'<link rel="modulepreload" crossorigin href="{asset_prefix}{name}" {_MODULEPRELOAD_MARKER}>'
             for name in preload_names
+        ]
+        hint_lines.extend(
+            f'<link rel="prefetch" as="script" crossorigin href="{asset_prefix}{name}" {_MODULEPRELOAD_MARKER}>'
+            for name in prefetch_names
         )
+        preload_block = "\n".join(hint_lines)
         text = re.sub(
             r"(</head>)",
             lambda m: preload_block + "\n" + m.group(1),
@@ -1426,6 +1454,10 @@ def write_gateway_runtime_env(env: dict[str, str], settings: dict[str, str]) -> 
         "HERMES_FNOS_UVLOOP",
         "HERMES_FNOS_STATUS_CACHE_TTL",
         "HERMES_FNOS_BOOT_CACHE_TTL",
+        "HERMES_FNOS_MODEL_CACHE_TTL",
+        "HERMES_FNOS_MODEL_PROBE_BUDGET_S",
+        "HERMES_FNOS_MODELS_DEV_IDLE_SEC",
+        "HERMES_FNOS_KEEP_OPENAPI",
         "HERMES_FNOS_STATIC_MEM_MB",
         "UV_INDEX_URL",
         "PIP_INDEX_URL",

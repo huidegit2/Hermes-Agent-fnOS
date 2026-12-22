@@ -1,16 +1,18 @@
-"""Hermes Agent fnOS low-RAM runtime hook (loaded via PYTHONPATH).
+"""Hermes Agent fnOS low-RAM runtime hook (loaded via PYTHONPATH / venv .pth).
 
 Activated ONLY when HERMES_FNOS_LOWMEM=1 and running the long-lived `gateway`
-process. Periodically runs gc.collect() + glibc malloc_trim(0) so startup peak
-allocations (e.g. parsing 7 MB models_dev_cache.json and 690+ FastAPI routes)
-are returned to the Linux kernel instead of staying pinned in RSS on 4 GB NAS
-hardware. Never modifies upstream files and survives `hermes update`.
+process. Tightens GC thresholds, evicts the ~50-70 MiB in-memory models.dev dict
+after idle periods (leaving the disk cache intact so reloads are instant), and
+periodically runs gc.collect() + glibc malloc_trim(0) so peak allocations return
+to the Linux kernel instead of staying pinned in RSS/Swap on 4 GB NAS hardware.
+Never modifies upstream files and survives `hermes update`.
 """
 
 from __future__ import annotations
 
 import os
 import sys
+import time
 
 
 def _should_enable() -> bool:
@@ -20,11 +22,75 @@ def _should_enable() -> bool:
     return "gateway" in argv
 
 
+def _ensure_models_dev_access_hook() -> object | None:
+    """Instrument agent.models_dev.fetch_models_dev lazily once the module is imported."""
+    mod = sys.modules.get("agent.models_dev")
+    if mod is None:
+        return None
+    orig_fetch = getattr(mod, "fetch_models_dev", None)
+    if callable(orig_fetch) and not getattr(orig_fetch, "_fnos_lowmem_tracked", False):
+        mod._fnos_last_access = time.monotonic()
+
+        def _tracked_fetch(*args, _orig=orig_fetch, _mod=mod, **kwargs):
+            _mod._fnos_last_access = time.monotonic()
+            return _orig(*args, **kwargs)
+
+        _tracked_fetch._fnos_lowmem_tracked = True
+        mod.fetch_models_dev = _tracked_fetch
+    return mod
+
+
+def evict_idle_models_dev_cache(idle_sec: float) -> bool:
+    """Drop agent.models_dev._models_dev_cache after idle_sec of inactivity.
+
+    Keeps ~/.hermes/models_dev_cache.json untouched on disk and never blocks
+    a live foreground fetch or background refresh.
+    """
+    if idle_sec <= 0:
+        return False
+    mod = _ensure_models_dev_access_hook()
+    if mod is None:
+        return False
+    cache = getattr(mod, "_models_dev_cache", None)
+    if not cache:
+        return False
+    if getattr(mod, "_models_dev_refresh_in_flight", False):
+        return False
+    last_access = float(getattr(mod, "_fnos_last_access", 0.0) or 0.0)
+    if last_access <= 0.0:
+        mod._fnos_last_access = time.monotonic()
+        return False
+    if (time.monotonic() - last_access) < idle_sec:
+        return False
+    fetch_lock = getattr(mod, "_models_dev_fetch_lock", None)
+    if fetch_lock is not None:
+        if not fetch_lock.acquire(blocking=False):
+            return False
+    try:
+        # Re-check after taking the lock in case a concurrent caller just accessed it.
+        if (time.monotonic() - float(getattr(mod, "_fnos_last_access", 0.0) or 0.0)) < idle_sec:
+            return False
+        if getattr(mod, "_models_dev_refresh_in_flight", False):
+            return False
+        if not getattr(mod, "_models_dev_cache", None):
+            return False
+        mod._models_dev_cache = {}
+        mod._models_dev_cache_time = 0
+        return True
+    finally:
+        if fetch_lock is not None:
+            fetch_lock.release()
+
+
 def _start_trim_thread() -> None:
     import ctypes
     import gc
     import threading
-    import time
+
+    try:
+        gc.set_threshold(500, 8, 8)
+    except Exception:
+        pass
 
     try:
         libc = ctypes.CDLL("libc.so.6")
@@ -35,12 +101,14 @@ def _start_trim_thread() -> None:
         malloc_trim = None
 
     initial_delay = max(10, int(os.environ.get("HERMES_FNOS_TRIM_INIT_SEC", "25") or "25"))
-    interval = max(60, int(os.environ.get("HERMES_FNOS_TRIM_INTERVAL_SEC", "300") or "300"))
+    interval = max(60, int(os.environ.get("HERMES_FNOS_TRIM_INTERVAL_SEC", "180") or "180"))
+    models_dev_idle = float(os.environ.get("HERMES_FNOS_MODELS_DEV_IDLE_SEC", "300") or "300")
 
     def _loop() -> None:
         time.sleep(initial_delay)
         while True:
             try:
+                evict_idle_models_dev_cache(models_dev_idle)
                 gc.collect()
                 if malloc_trim is not None:
                     malloc_trim(0)

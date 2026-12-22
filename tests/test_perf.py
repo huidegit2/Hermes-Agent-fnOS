@@ -17,6 +17,7 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 PERF_PATH = ROOT / "app" / "server" / "portal_perf.py"
 SUPERVISOR_PATH = ROOT / "app" / "server" / "supervisor.py"
+LOWMEM_PATH = ROOT / "app" / "runtime" / "lowmem" / "sitecustomize.py"
 
 
 def load_module(name: str, path: Path):
@@ -113,8 +114,9 @@ class TestPortalPerf(unittest.TestCase):
             self.assertIn('href="./assets/browser-transport-bbb.js"', html)
             self.assertIn('href="./assets/vendor-react-ccc.js"', html)
             self.assertIn('href="./assets/sdk-ddd.js"', html)
-            # Non-core lazy route chunk should not be preloaded
-            self.assertNotIn("settings-general-eee.js", html)
+            # Settings chunk should be low-priority idle prefetch, NOT high-priority modulepreload
+            self.assertIn('rel="prefetch" as="script" crossorigin href="./assets/settings-general-eee.js"', html)
+            self.assertNotIn('rel="modulepreload" crossorigin href="./assets/settings-general-eee.js"', html)
             # Second call is idempotent
             self.assertFalse(sup.patch_webapp_notranslate(dist))
 
@@ -455,6 +457,143 @@ class TestPortalPerf(unittest.TestCase):
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+    def test_model_settings_cache_refresh_bypass_and_auth_mtime(self) -> None:
+        perf = load_module("hermes_fnos_perf_models_test", PERF_PATH)
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            auth_file = home / "auth.json"
+            auth_file.write_text('{"v":1}\n', encoding="utf-8")
+            old_home = os.environ.get("HERMES_HOME")
+            os.environ["HERMES_HOME"] = str(home)
+            try:
+                calls: list[tuple[str, bytes]] = []
+
+                async def inner_app(scope, receive, send):
+                    path = scope["path"]
+                    qs = bytes(scope.get("query_string") or b"")
+                    calls.append((path, qs))
+                    payload = (f'{{"path":"{path}","n":{len(calls)},"pad":"' + ("m" * 1400) + '"}').encode("utf-8")
+                    await send({
+                        "type": "http.response.start",
+                        "status": 200,
+                        "headers": [(b"content-type", b"application/json")],
+                    })
+                    await send({"type": "http.response.body", "body": payload, "more_body": False})
+
+                mw = perf.FnOSWebPerfMiddleware(inner_app)
+
+                async def scenario():
+                    # 1. /api/model/options caches compact gzip bytes & serves both gzip and plain callers
+                    st1, h1, b1 = await call_asgi(mw, "GET", "/api/model/options", [(b"accept-encoding", b"gzip")])
+                    st2, h2, b2 = await call_asgi(mw, "GET", "/api/model/options", [])
+                    self.assertEqual((st1, st2), (200, 200))
+                    self.assertEqual(h1[b"content-encoding"], b"gzip")
+                    self.assertNotIn(b"content-encoding", h2)
+                    self.assertEqual(gzip.decompress(b1), b2)
+                    self.assertEqual(sum(1 for p, _ in calls if p == "/api/model/options"), 1)
+
+                    # 2. Explicit ?refresh=1 busts cache and executes live backend
+                    scope_refresh = {
+                        "type": "http",
+                        "http_version": "1.1",
+                        "method": "GET",
+                        "path": "/api/model/options",
+                        "raw_path": b"/api/model/options",
+                        "query_string": b"explicit_only=1&refresh=1",
+                        "headers": [(b"accept-encoding", b"gzip")],
+                    }
+                    sent = []
+                    await mw(scope_refresh, lambda: None, lambda m: sent.append(m) or asyncio.sleep(0))
+                    self.assertEqual(sum(1 for p, _ in calls if p == "/api/model/options"), 2)
+                    # Previous cached /api/model/options entry was also invalidated
+                    await call_asgi(mw, "GET", "/api/model/options", [(b"accept-encoding", b"gzip")])
+                    self.assertEqual(sum(1 for p, _ in calls if p == "/api/model/options"), 3)
+
+                    # 3. /api/providers/oauth invalidates immediately when auth.json mtime changes
+                    await call_asgi(mw, "GET", "/api/providers/oauth", [(b"accept-encoding", b"gzip")])
+                    await call_asgi(mw, "GET", "/api/providers/oauth", [(b"accept-encoding", b"gzip")])
+                    self.assertEqual(sum(1 for p, _ in calls if p == "/api/providers/oauth"), 1)
+                    time.sleep(0.02)
+                    auth_file.write_text('{"v":2}\n', encoding="utf-8")
+                    await call_asgi(mw, "GET", "/api/providers/oauth", [(b"accept-encoding", b"gzip")])
+                    self.assertEqual(sum(1 for p, _ in calls if p == "/api/providers/oauth"), 2)
+
+                asyncio.run(scenario())
+            finally:
+                if old_home is None:
+                    os.environ.pop("HERMES_HOME", None)
+                else:
+                    os.environ["HERMES_HOME"] = old_home
+
+    def test_model_info_probe_cache_openapi_trim_and_lowmem_eviction(self) -> None:
+        perf = load_module("hermes_fnos_perf_mem_test", PERF_PATH)
+        lowmem = load_module("hermes_fnos_lowmem_test", LOWMEM_PATH)
+        import threading
+
+        # 1. Model info probe budget tightened to 2.0s and memoized
+        probe_calls = 0
+        fake_models_mod = types.ModuleType("hermes_cli.web_routers.models")
+        fake_models_mod._MODEL_INFO_PROBE_BUDGET_S = 5.0
+
+        def fake_probe(model, model_cfg, base_url, provider, profile=None):
+            nonlocal probe_calls
+            probe_calls += 1
+            return 200000
+
+        fake_models_mod._bounded_context_length_probe = fake_probe
+
+        # 2. Fake agent.models_dev for idle eviction test
+        fake_mdev = types.ModuleType("agent.models_dev")
+        fake_mdev._models_dev_cache = {"openai": {"models": {"gpt-5": {}}}}
+        fake_mdev._models_dev_cache_time = time.time()
+        fake_mdev._models_dev_refresh_in_flight = False
+        fake_mdev._models_dev_fetch_lock = threading.Lock()
+        fake_mdev.fetch_models_dev = lambda *a, **kw: fake_mdev._models_dev_cache
+
+        saved_mods = {
+            k: sys.modules.get(k) for k in ("hermes_cli.web_routers.models", "agent.models_dev")
+        }
+        try:
+            sys.modules["hermes_cli.web_routers.models"] = fake_models_mod
+            sys.modules["agent.models_dev"] = fake_mdev
+
+            perf._patch_model_info_probe()
+            self.assertEqual(fake_models_mod._MODEL_INFO_PROBE_BUDGET_S, 2.0)
+            self.assertEqual(fake_models_mod._bounded_context_length_probe("gpt-5", {}, "https://api.example", "openai"), 200000)
+            self.assertEqual(fake_models_mod._bounded_context_length_probe("gpt-5", {}, "https://api.example", "openai"), 200000)
+            self.assertEqual(probe_calls, 1)
+
+            # FastAPI OpenAPI schema trimming
+            fake_app = types.SimpleNamespace(
+                openapi_url="/openapi.json",
+                docs_url="/docs",
+                redoc_url="/redoc",
+                openapi_schema={"paths": {}},
+            )
+            perf._trim_fastapi_openapi(fake_app)
+            self.assertIsNone(fake_app.openapi_url)
+            self.assertIsNone(fake_app.docs_url)
+            self.assertIsNone(fake_app.redoc_url)
+            self.assertIsNone(fake_app.openapi_schema)
+
+            # models_dev idle eviction: instruments first, skips when fresh, skips when refresh in flight, evicts when idle
+            self.assertFalse(lowmem.evict_idle_models_dev_cache(60.0))
+            fake_mdev.fetch_models_dev()
+            self.assertFalse(lowmem.evict_idle_models_dev_cache(60.0))
+            fake_mdev._fnos_last_access = time.monotonic() - 120.0
+            fake_mdev._models_dev_refresh_in_flight = True
+            self.assertFalse(lowmem.evict_idle_models_dev_cache(60.0))
+            fake_mdev._models_dev_refresh_in_flight = False
+            self.assertTrue(lowmem.evict_idle_models_dev_cache(60.0))
+            self.assertEqual(fake_mdev._models_dev_cache, {})
+            self.assertEqual(fake_mdev._models_dev_cache_time, 0)
+        finally:
+            for k, v in saved_mods.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
 
 
 def os_urandom_like(n: int) -> bytes:
