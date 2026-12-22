@@ -56,11 +56,11 @@ def evict_idle_models_dev_cache(idle_sec: float) -> bool:
         return False
     if getattr(mod, "_models_dev_refresh_in_flight", False):
         return False
-    last_access = float(getattr(mod, "_fnos_last_access", 0.0) or 0.0)
-    if last_access <= 0.0:
+    last_access = getattr(mod, "_fnos_last_access", None)
+    if last_access is None:
         mod._fnos_last_access = time.monotonic()
         return False
-    if (time.monotonic() - last_access) < idle_sec:
+    if (time.monotonic() - float(last_access)) < idle_sec:
         return False
     fetch_lock = getattr(mod, "_models_dev_fetch_lock", None)
     if fetch_lock is not None:
@@ -68,7 +68,8 @@ def evict_idle_models_dev_cache(idle_sec: float) -> bool:
             return False
     try:
         # Re-check after taking the lock in case a concurrent caller just accessed it.
-        if (time.monotonic() - float(getattr(mod, "_fnos_last_access", 0.0) or 0.0)) < idle_sec:
+        cur_last = getattr(mod, "_fnos_last_access", None)
+        if cur_last is None or (time.monotonic() - float(cur_last)) < idle_sec:
             return False
         if getattr(mod, "_models_dev_refresh_in_flight", False):
             return False
