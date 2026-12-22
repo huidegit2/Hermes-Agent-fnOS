@@ -46,7 +46,7 @@ FORBIDDEN_IDENTITIES = {"fndepot"}
 
 APP_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-SEMVER_LIKE_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+SEMVER_LIKE_RE = re.compile(r"^\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 
 MAX_FNPACK_BYTES = 2 * 1024 * 1024
 MAX_ICON_BYTES = 500 * 1024
@@ -394,11 +394,11 @@ def _extract_changelog_summary(changelog_path: Path, version: str) -> str:
     return "；".join(bullets) + "。" if bullets else ""
 
 
-def _semver_sort_key(ver: str) -> tuple[int, int, int, str]:
-    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(.*)$", ver)
+def _semver_sort_key(ver: str) -> tuple[int, int, int, int, str]:
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?(.*)$", ver)
     if not m:
-        return (0, 0, 0, ver)
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4))
+        return (0, 0, 0, 0, ver)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4) or 0), m.group(5))
 
 
 def update_release(

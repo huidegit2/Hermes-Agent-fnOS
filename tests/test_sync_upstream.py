@@ -37,6 +37,12 @@ class TestSyncUpstream(unittest.TestCase):
         with mock.patch.object(mod, "http_get", side_effect=fake_http_get):
             self.assertEqual(mod.fetch_latest_tag(), "v1.0.8")
 
+    def test_four_part_local_version_compares_against_upstream_base(self) -> None:
+        mod = load_sync()
+        self.assertEqual(mod.parse_version_tuple("1.0.8.1"), (1, 0, 8))
+        self.assertEqual(mod.parse_version_tuple("v1.0.8"), (1, 0, 8))
+        self.assertGreater(mod.parse_version_tuple("1.0.9"), mod.parse_version_tuple("1.0.8.1"))
+
     def test_workflows_support_auto_sync_and_explicit_overwrite(self) -> None:
         sync_yml = (ROOT / ".github" / "workflows" / "sync-upstream.yml").read_text(encoding="utf-8")
         release_yml = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")

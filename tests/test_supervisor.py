@@ -169,14 +169,18 @@ class TestHermesFnOSPackaging(unittest.TestCase):
         assert theme.loader is not None
         theme.loader.exec_module(portal_theme)
         upstream_template = """<!doctype html>
-<html><head>
+<html lang="en"><head>
+<title>Sign in — Hermes Agent</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Example">
 <style>
   :root {{ --background: #170d02; }}
 </style>
 </head><body><main>
 <div class="brand">Nous<span class="dot"></span>Research</div>
+<h1>Sign in</h1>
+<p class="subtitle">Choose a sign-in method to continue to the Hermes Agent dashboard.</p>
 <div class="provider-list">{provider_buttons}</div>
+<footer><span class="sep"></span>Public bind &middot; Auth required<span class="sep"></span></footer>
 </main>{password_script}</body></html>"""
         themed_login = portal_theme.style_login(upstream_template, ".test { color: #0000f2; }")
         self.assertIn('id="hermes-fnos-theme"', themed_login)
@@ -185,10 +189,27 @@ class TestHermesFnOSPackaging(unittest.TestCase):
         self.assertIn("{password_script}", themed_login)
         self.assertNotIn("fonts.googleapis.com", themed_login)
         self.assertIn("Hermes Agent</div>", themed_login)
+        self.assertIn('lang="zh-CN"', themed_login)
+        self.assertIn("<h1>管理员登录</h1>", themed_login)
+        self.assertIn("局域网访问", themed_login)
         rendered_login = themed_login.format(provider_buttons='<a class="provider-btn">Provider</a>', password_script="")
         self.assertIn(".test { color: #0000f2; }", rendered_login)
         self.assertIn("Provider</a>", rendered_login)
         self.assertNotIn("{{", rendered_login)
+        localized_form = portal_theme.localize_password_form(
+            '<form class="provider-form"><div class="form-title">Sign in with Password</div>'
+            '<span class="field-label">Username</span><span class="field-label">Password</span>'
+            '<button class="provider-btn" type="submit">Sign in</button></form>'
+        )
+        self.assertIn("账号密码登录", localized_form)
+        self.assertIn("管理员账号", localized_form)
+        self.assertIn("管理员密码", localized_form)
+        self.assertIn(">登录</button>", localized_form)
+        localized_script = portal_theme.localize_password_script(
+            "var msg = 'Invalid username or password.'; var e = 'Network error. Please try again.';"
+        )
+        self.assertIn("账号或密码错误。", localized_script)
+        self.assertIn("网络异常，请检查连接后重试。", localized_script)
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             sup.VAR_DIR = td_path

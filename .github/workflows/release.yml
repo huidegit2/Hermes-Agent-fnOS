@@ -80,7 +80,7 @@ jobs:
           if [[ "$REQ" == v* ]]; then
             REQ="${REQ#v}"
           fi
-          if ! [[ "$REQ" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if ! [[ "$REQ" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
             echo "Invalid version: $REQ" >&2
             exit 1
           fi
@@ -248,10 +248,11 @@ jobs:
             SIGN_NOTE="已使用飞牛开发者证书签名"
           fi
 
+          UPSTREAM_VERSION="$(printf '%s' "$VERSION" | cut -d. -f1-3)"
           cat > RELEASE_NOTES.md <<EOF
           ## Hermes Agent for 飞牛 fnOS v${VERSION}（纯原生应用版）
 
-          - **上游版本**：[NousResearch/hermes-agent v${VERSION}](https://github.com/NousResearch/hermes-agent/releases/tag/v${VERSION})（MIT License）
+          - **上游版本**：[NousResearch/hermes-agent v${UPSTREAM_VERSION}](https://github.com/NousResearch/hermes-agent/releases/tag/v${UPSTREAM_VERSION})（MIT License）
           - **签名状态**：${SIGN_NOTE}
           - **端到端验证**：Full 离线包已在 CI 中完成异路径解压、路径重定位、密码鉴权写入与 \`hermes gateway run\` HTTP 200 登录页实测。
 

@@ -11,6 +11,7 @@ set -euo pipefail
 
 OUT_TAR="${1:?Usage: $0 <output_tar_gz> <version>}"
 VERSION="${2:-1.0.8}"
+UPSTREAM_VERSION="$(printf '%s' "$VERSION" | cut -d. -f1-3)"
 UV_VERSION="${UV_VERSION:-0.13.5}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CACHE_ROOT="${HERMES_BUILD_CACHE:-$ROOT/.build-cache}"
@@ -37,14 +38,14 @@ export PYTHONUTF8=1
 export CI=1
 unset FNPACK_KEY FNPACK_CERT
 
-echo "==> [Seed 1/5] 准备 Hermes Agent v${VERSION} 源码目录..."
-EXT4_SRC="$REAL_HOME/.cache/hermes-src-v${VERSION}"
+echo "==> [Seed 1/5] 准备 Hermes Agent v${UPSTREAM_VERSION} 源码目录 (包版本 ${VERSION})..."
+EXT4_SRC="$REAL_HOME/.cache/hermes-src-v${UPSTREAM_VERSION}"
 if [ ! -d "$EXT4_SRC/.git" ]; then
     mkdir -p "$REAL_HOME/.cache"
     if [ -d "$CACHE_ROOT/hermes-agent-src/.git" ]; then
         cp -a "$CACHE_ROOT/hermes-agent-src" "$EXT4_SRC"
     else
-        git clone --depth 1 --branch "v${VERSION}" https://github.com/NousResearch/hermes-agent.git "$EXT4_SRC"
+        git clone --depth 1 --branch "v${UPSTREAM_VERSION}" https://github.com/NousResearch/hermes-agent.git "$EXT4_SRC"
     fi
 fi
 cp -a "$EXT4_SRC" "$BUILD_VAR/hermes-agent"

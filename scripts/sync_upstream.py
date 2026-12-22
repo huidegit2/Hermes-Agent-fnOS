@@ -28,6 +28,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parent.parent
 UPSTREAM_REPO = "NousResearch/hermes-agent"
 SEMVER_RE = re.compile(r"^v?(\d+\.\d+\.\d+)$")
+LOCAL_VER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$")
 
 
 def http_get(url: str) -> bytes:
@@ -49,11 +50,11 @@ def read_local_version() -> str:
 
 
 def parse_version_tuple(ver: str) -> tuple[int, int, int]:
-    m = SEMVER_RE.match(ver.strip())
+    """Return the upstream 3-part base version tuple (ignoring optional 4th fnOS revision digit)."""
+    m = LOCAL_VER_RE.fullmatch(ver.strip())
     if not m:
         raise ValueError(f"Unsupported version format: {ver}")
-    parts = m.group(1).split(".")
-    return (int(parts[0]), int(parts[1]), int(parts[2]))
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 
 def validate_version(ver: str) -> str:

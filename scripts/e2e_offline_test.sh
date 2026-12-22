@@ -75,6 +75,7 @@ if [ "$READY" -ne 1 ]; then
 fi
 
 grep -q 'id="hermes-fnos-theme"' <<< "$LAST_HTTP" || { echo "Gateway 登录页未加载 fnOS 样式" >&2; exit 1; }
+grep -q '管理员账号' <<< "$LAST_HTTP" && grep -q '管理员密码' <<< "$LAST_HTTP" || { echo "Gateway 登录页未完成简体中文化!" >&2; exit 1; }
 GZIP_HDRS="$(curl -sS -I -L -H 'Accept-Encoding: gzip' --max-time 5 "http://127.0.0.1:${PORT}/" 2>/dev/null || true)"
 grep -qi '^content-encoding:[[:space:]]*gzip' <<< "$GZIP_HDRS" || {
     GZIP_GET_HDRS="$(curl -sS -D - -o /dev/null -L -H 'Accept-Encoding: gzip' --max-time 5 "http://127.0.0.1:${PORT}/" 2>/dev/null || true)"

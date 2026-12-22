@@ -1,12 +1,19 @@
 # 更新日志 (CHANGELOG)
 
+## [1.0.8.1] - 2026-12-22
+
+- 基于上游 [NousResearch/hermes-agent v1.0.8](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.8) 发布 fnOS 性能优化版
+- 补全 Gateway 账号密码登录页简体中文化（标题、账号/密码标签、登录按钮及错误提示统一为中文，与引导门户一致）
+- 新增 Web 端加载加速优化：装配前端时离线预压缩 `.js` / `.css` / `.svg` / `.ttf` / `.json` 为 `.gz`，通过 venv `.pth` 钩子以零 CPU 开销直出预压缩资源（支持 `ETag`/`304`），动态 JSON 接口流式 GZip（跳过 SSE 流式对话与 WebSocket）
+- 为 `/ds-assets/`、`/fonts/`、`/hermes*.png` 等静态大资源补齐 7 天 `Cache-Control` 缓存头，大幅提升低功耗 ARM64 飞牛（如 RK3566）与远程/组网访问的首屏和二次打开速度
+- 支持 4 段式 fnOS 修订版本号（如 `1.0.8.1`）直接覆盖升级，完整保留全部用户数据与配置，同时保持上游新版本自动同步
+
 ## [1.0.8] - 2026-12-21
 
 - 自动同步上游 [NousResearch/hermes-agent v1.0.8](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.8)
 - 同步上游官方 `install.sh`、图标资源与 `pm/lock.json` 中的 `uv` 版本校验值
 - 修复引导门户预设 PyPI 镜像传播、`skip_update` 重试循环、`fnos.env` 引号解析与原子写入、卸载前孤儿进程清理等问题
 - 适配 [FnDepot V2](https://github.com/EWEDLCM/FnDepot) 外部应用源规范（新增根目录 `fnpack.json` 与自动校验/发布联动）
-- 新增 Web 端加载加速优化（静态资源离线预压缩 `.gz` 零 CPU 直出 + 动态响应 GZip + 大图/字体长效缓存，覆盖升级即自动生效）
 - 修复同步上游与强制覆盖构建流程，定时每 6 小时自动追踪上游稳定版并保持与上游版本号一致
 - 自动预编译跨平台静态 Webapp 前端与 `x86_64` 离线种子并发布双架构 `.fpk`
 
