@@ -75,6 +75,11 @@ if [ "$READY" -ne 1 ]; then
 fi
 
 grep -q 'id="hermes-fnos-theme"' <<< "$LAST_HTTP" || { echo "Gateway 登录页未加载 fnOS 样式" >&2; exit 1; }
+GZIP_HDRS="$(curl -sS -I -L -H 'Accept-Encoding: gzip' --max-time 5 "http://127.0.0.1:${PORT}/" 2>/dev/null || true)"
+grep -qi '^content-encoding:[[:space:]]*gzip' <<< "$GZIP_HDRS" || {
+    GZIP_GET_HDRS="$(curl -sS -D - -o /dev/null -L -H 'Accept-Encoding: gzip' --max-time 5 "http://127.0.0.1:${PORT}/" 2>/dev/null || true)"
+    grep -qi '^content-encoding:[[:space:]]*gzip' <<< "$GZIP_GET_HDRS" || { echo "Gateway 未启用 GZip 压缩响应!" >&2; echo "$GZIP_GET_HDRS" >&2; exit 1; }
+}
 echo "==> [E2E 4/4] 验证轻量守护、中文默认、低内存配置、安全凭据与平滑停止..."
 [ ! -f "$VAR_DIR/.pending_password" ] || { echo "✗ 临时密码文件未清除!" >&2; exit 1; }
 grep -q "password_hash:" "$VAR_DIR/home/config.yaml" || { echo "✗ config.yaml 中未写入 password_hash!" >&2; exit 1; }

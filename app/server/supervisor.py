@@ -13,6 +13,7 @@ Runs exclusively on the host's built-in Python 3 standard library.
 from __future__ import annotations
 
 import collections
+import gzip
 import hashlib
 from http.cookies import SimpleCookie
 import http.server
@@ -357,6 +358,51 @@ def _safe_extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
         tf.extractall(path=dest, filter="tar")
     else:
         tf.extractall(path=dest)
+
+
+_PRECOMPRESS_EXTS = frozenset({".js", ".mjs", ".css", ".svg", ".ttf", ".otf", ".json", ".wasm"})
+_PRECOMPRESS_MIN_BYTES = 1024
+
+
+def precompress_webapp_dist(dist_dir: Path, emit) -> int:
+    """Create .gz sidecars for hashed static assets under dist-webapp/assets once per upgrade.
+
+    Served directly by _hermes_fnos_perf with zero runtime CPU cost on low-power ARM64 NAS devices.
+    """
+    assets_dir = dist_dir / "assets"
+    if not assets_dir.is_dir():
+        return 0
+    created = 0
+    for root_str, _, filenames in os.walk(assets_dir, followlinks=False):
+        root_path = Path(root_str)
+        for name in filenames:
+            p = root_path / name
+            if p.is_symlink() or p.suffix.lower() not in _PRECOMPRESS_EXTS:
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if st.st_size < _PRECOMPRESS_MIN_BYTES:
+                continue
+            gz_path = p.with_name(p.name + ".gz")
+            try:
+                if gz_path.is_file() and gz_path.stat().st_mtime >= st.st_mtime:
+                    continue
+                raw = p.read_bytes()
+                compressed = gzip.compress(raw, compresslevel=6)
+                if len(compressed) >= int(len(raw) * 0.92):
+                    gz_path.unlink(missing_ok=True)
+                    continue
+                tmp = p.with_name(p.name + ".gz.tmp")
+                tmp.write_bytes(compressed)
+                tmp.replace(gz_path)
+                created += 1
+            except OSError:
+                continue
+    if created:
+        emit(f"已预压缩 {created} 个静态前端资源 (.gz)，Web 端加载将零 CPU 压缩直出")
+    return created
 
 
 def install_bundled_webapp_dist(emit, *, force: bool = False) -> bool:
@@ -905,6 +951,7 @@ def install_venv_hooks(emit) -> None:
             hooks = (
                 ("_hermes_fnos_lowmem", LOWMEM_PYTHONPATH / "sitecustomize.py", ""),
                 ("_hermes_fnos_theme", SERVER_DIR / "portal_theme.py", "; _hermes_fnos_theme.install_gateway_theme()"),
+                ("_hermes_fnos_perf", SERVER_DIR / "portal_perf.py", "; _hermes_fnos_perf.install_gateway_perf()"),
             )
             for name, source, call in hooks:
                 for dest, content in (
@@ -924,6 +971,7 @@ def finalize_configuration(env: dict[str, str], settings: dict[str, str], emit) 
     active_dist = resolve_active_webapp_dist()
     if active_dist is not None:
         env["HERMES_WEBAPP_DIST"] = str(active_dist)
+        precompress_webapp_dist(active_dist, emit)
     ensure_workspace_link(emit)
     install_venv_hooks(emit)
     patch_webapp_config(env, settings, emit)
