@@ -27,7 +27,7 @@
       "icon_url": "./ICON_256.PNG",
       "readme_url": "./README.md",
       "bug_report_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/issues",
-      "details_updated_at": "2026-12-23T10:42:17+08:00",
+      "details_updated_at": "2026-12-23T18:22:20+08:00",
       "maintainer": "Nous Research",
       "maintainer_url": "https://github.com/NousResearch/hermes-agent",
       "distributor": "huidegit2",
@@ -187,6 +187,27 @@
               "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.0.8-5/com.hermes.agent-slim-arm64.fpk",
               "sha256": "d1b1e646d6129a322d5198b28450ffb83bd48625e7b2c0b273772ea73944a68f",
               "size": 35451264
+            }
+          }
+        },
+        "1.0.8-12": {
+          "changelog": "x86_64 和 ARM64 安装包内置 Rust 守护进程和模型目录索引，按需解析模型记录。原生组件不可用时保留 Python 回退路径；工作台重连时减少重复读取。配置、模型信息、工具集和技能列表的只读操作减少对全局写入锁的等待，保留档案和密钥隔离；打开模型列表时，在本次加载内复用供应商目录映射和未找到可用凭据的检查结果。已有模型列表的自定义端点自动探测时使用 1.5 秒快速模式，手动刷新仍执行完整探测；上下文长度探测默认等待 80 毫秒，慢探测在后台继续，手动设置的长度优先。新增连接、模型列表和原生目录诊断日志；修复网页版反复显示软件渲染提示的问题，保留真实的远程显示提醒，不改变 GPU 设置。",
+          "updated_at": "2026-12-23T18:22:20+08:00",
+          "i18n": {
+            "en-US": {
+              "changelog": "Hermes Agent v1.0.8 packaged for x86_64 and ARM64 fnOS (build 1.0.8-12)."
+            }
+          },
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.0.8-12/com.hermes.agent-slim-x86_64.fpk",
+              "sha256": "f4f600f9236230fe81aea440d610de861a6f4bf793297725fad9a3f42183787e",
+              "size": 36439810
+            },
+            "arm": {
+              "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.0.8-12/com.hermes.agent-slim-arm64.fpk",
+              "sha256": "2182982e2fe69d5c006f548b77c376f5202f5fb67e9fd30b23fd7a95b69e9593",
+              "size": 36024264
             }
           }
         }
