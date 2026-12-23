@@ -27,7 +27,7 @@
       "icon_url": "./ICON_256.PNG",
       "readme_url": "./README.md",
       "bug_report_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/issues",
-      "details_updated_at": "2026-12-22T23:29:58+08:00",
+      "details_updated_at": "2026-12-23T10:42:17+08:00",
       "maintainer": "Nous Research",
       "maintainer_url": "https://github.com/NousResearch/hermes-agent",
       "distributor": "huidegit2",
@@ -166,6 +166,27 @@
               "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.0.8-4/com.hermes.agent-slim-arm64.fpk",
               "sha256": "2a7c49db7fa1e64b9223f2d3bfaa25d74e59fa19b5d97ff7df3ce55d8d99366c",
               "size": 35449070
+            }
+          }
+        },
+        "1.0.8-5": {
+          "changelog": "修复刷新模型及保存设置时的并发缓存回填；按请求实际使用的 Profile 校验配置变化，无法解析时跳过缓存；本地模型加载、Web 访问、消息平台及桌面控制状态改为实时读取。上下文长度探测仅长期缓存成功结果，未知结果的 HTTP 缓存最长 5 秒，手动刷新模型时同时失效；API 响应体缓存上限为 12 MiB，写入时优先清理过期项，有缓存时每 60 秒清扫一次。静态资源仍单独使用默认 6 MiB 的缓存；闲置回收模型目录前按提供商核对磁盘副本，文件缺失、损坏或与内存不一致时保留内存数据；合并并发冷加载，避免重复解析；修复 OpenAPI 文档路由未实际关闭、HEAD 响应长度及缓存开关失效问题，补充并发、过期及异常恢复回归测试。",
+          "updated_at": "2026-12-23T10:42:17+08:00",
+          "i18n": {
+            "en-US": {
+              "changelog": "Synced with upstream NousResearch/hermes-agent v1.0.8-5 for x86_64 and ARM64 fnOS."
+            }
+          },
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.0.8-5/com.hermes.agent-slim-x86_64.fpk",
+              "sha256": "3df868776c6b0ced01e4d85b61d946443977c5b7f4a07a1f2eab49bf057e7f4d",
+              "size": 35853187
+            },
+            "arm": {
+              "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.0.8-5/com.hermes.agent-slim-arm64.fpk",
+              "sha256": "d1b1e646d6129a322d5198b28450ffb83bd48625e7b2c0b273772ea73944a68f",
+              "size": 35451264
             }
           }
         }
