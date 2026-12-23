@@ -29,6 +29,30 @@ Hermes-Agent-fnOS/
 └── manifest                  # 飞牛应用元数据
 ```
 
+## Rust 原生运行时（开发分支）
+
+构建机需要 Rust stable（至少 1.89，含 Cargo）、Linux 链接器。安装端仍需要系统 Python 3 和 Bash，不需要 Rust。`HERMES_BUILD_NATIVE=0` 可以构建不包含原生组件的兼容包；测试兼容包时也设置该变量。默认构建不会在编译失败时悄悄跳过 Rust。
+
+- **启动**：`cmd/main` 检查 `runtime/bin/hermes-fnos --check`，缺失或无法执行时走原有 Python → Bash 路径。原生守护进程持有 supervisor PID，等待更新锁，调用一次性 `supervisor.py --prepare` 做安装、自检、修复和配置同步，再启动独立进程组。配置失败或退出码 78 不重启，其他退出退避 2–60 秒。更新仍由上游执行，没有新增独立的完整安装回滚。`HERMES_FNOS_NATIVE_WATCHDOG=0` 禁用。
+- **目录**：`portal_native.py` 通过虚拟环境钩子加载 `runtime/lib/_fnos_catalog.abi3.so`（CPython 3.10+）。只在 Gateway 导入 `agent.models_dev` 时装配，保留上游网络、ETag、别名、配置覆盖及异常处理。磁盘快照只保存原始文本、索引和提供商字段，按需解析单条记录；网络刷新仍会短暂生成完整字典，写入验证通过才压缩。`HERMES_FNOS_NATIVE_CATALOG=0` 禁用。
+- **静态文件**：`HERMES_FNOS_NATIVE_WEB=1` 开启实验路径（默认关闭，需要 Web 性能中间件）。仅为已匹配的预压缩资源提供 Rust 文件定位、校验和读取，沿用 ASGI 的响应头、缓存和流控。没有额外 TCP 端口或反向代理，不接管登录、API、WebSocket 或 SSE。以上变量在启动 `cmd/main` 前设置，修改后需重启。
+
+```bash
+# 使用本机链接器；x86 主机交叉编译 ARM64 另需 gcc-aarch64-linux-gnu
+rustup target add aarch64-unknown-linux-gnu
+# 或按 Release 工作流安装 cargo-zigbuild 0.25.1 和 Zig 0.13.0，设置
+# export HERMES_USE_ZIG=1  # 两种架构均以 glibc 2.31 为基线
+cargo test --locked --manifest-path native/Cargo.toml
+export FNOS_TEST_APP="$(mktemp -d)"
+bash scripts/build_native.sh x86 "$FNOS_TEST_APP"
+python3 -m unittest discover -s tests -v
+HERMES_APP_DIR="$FNOS_TEST_APP" python3 scripts/bench_catalog.py
+```
+
+基准使用合成数据，分进程比较冷加载、额外常驻内存和精确命中耗时。原生路径会在命中时解析 JSON，单项热查可能更慢。该测试不代表真实模型设置页延迟或整机内存。
+
+Release 工作流会在 x86_64 和 ARM64 Linux 运行器上分别解开对应的 Slim 包，检查前端入口、运行原生组件测试并记录上述基准。可在同架构 Linux 主机上执行 `bash scripts/test_slim_fpk.sh dist/com.hermes.agent-slim-arm64.fpk` 复测 ARM64 包。测试版通过开发分支手动触发，勾选 `dry_run` 后仅上传 Actions 构建产物，跳过 Release 和 FnDepot 更新。
+
 ## 本地构建（Linux / WSL）
 
 ```bash

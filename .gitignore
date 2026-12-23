@@ -1,4 +1,5 @@
 .build-cache/
+native/target/
 dist/
 __pycache__/
 *.pyc

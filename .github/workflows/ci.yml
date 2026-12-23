@@ -39,12 +39,20 @@ jobs:
 
       - name: Bash syntax check
         run: |
-          for f in build.sh scripts/build_seed.sh scripts/e2e_offline_test.sh cmd/* app/scripts/install.sh app/scripts/watchdog.sh; do
+          for f in build.sh scripts/*.sh cmd/* app/scripts/install.sh app/scripts/watchdog.sh; do
             bash -n "$f"
           done
 
       - name: Validate FnDepot V2 fnpack.json
         run: python3 scripts/update_fnpack.py --validate
+
+      - name: Build and test native runtime
+        run: |
+          cargo fmt --manifest-path native/Cargo.toml --check
+          cargo clippy --manifest-path native/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path native/Cargo.toml --locked
+          bash scripts/build_native.sh x86 "$RUNNER_TEMP/native-app"
+          echo "FNOS_TEST_APP=$RUNNER_TEMP/native-app" >> "$GITHUB_ENV"
 
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v

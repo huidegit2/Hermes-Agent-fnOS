@@ -1047,15 +1047,16 @@ def install_venv_hooks(emit) -> None:
             continue
         try:
             hooks = (
+                ("_hermes_fnos_native", SERVER_DIR / "portal_native.py", None),
                 ("_hermes_fnos_lowmem", LOWMEM_PYTHONPATH / "sitecustomize.py", ""),
                 ("_hermes_fnos_theme", SERVER_DIR / "portal_theme.py", "; _hermes_fnos_theme.install_gateway_theme()"),
                 ("_hermes_fnos_perf", SERVER_DIR / "portal_perf.py", "; _hermes_fnos_perf.install_gateway_perf()"),
             )
             for name, source, call in hooks:
-                for dest, content in (
-                    (sp / f"{name}.py", source.read_bytes()),
-                    (sp / f"{name}.pth", f"import {name}{call}\n".encode()),
-                ):
+                files = [(sp / f"{name}.py", source.read_bytes())]
+                if call is not None:
+                    files.append((sp / f"{name}.pth", f"import {name}{call}\n".encode()))
+                for dest, content in files:
                     if not dest.is_file() or dest.read_bytes() != content:
                         dest.write_bytes(content)
             return
@@ -1502,15 +1503,19 @@ def write_gateway_runtime_env(env: dict[str, str], settings: dict[str, str]) -> 
     tmp.replace(RUNTIME_ENV_FILE)
 
 
+def prepare_gateway() -> None:
+    settings = current_settings()
+    env = build_subprocess_env(settings)
+    finalize_configuration(env, settings, log_line)
+    write_gateway_runtime_env(env, settings)
+
+
 def exec_lightweight_watchdog() -> bool:
     """Replace this ~20 MB Python supervisor in-place with ~2 MB bash watchdog (keeps same PID)."""
     bash_bin = shutil.which("bash") or ("/bin/bash" if os.path.exists("/bin/bash") else "")
     if not bash_bin or not WATCHDOG_SCRIPT.is_file():
         return False
-    settings = current_settings()
-    env = build_subprocess_env(settings)
-    finalize_configuration(env, settings, log_line)
-    write_gateway_runtime_env(env, settings)
+    prepare_gateway()
     log_line("配置与自检完成，移交至轻量 Shell 守护进程（释放 Python 引导器常驻内存）...")
     sys.stdout.flush()
     sys.stderr.flush()
@@ -1589,10 +1594,7 @@ def main() -> int:
     signal.signal(signal.SIGINT, handle_signal)
 
     if "--sync-only" in sys.argv[1:]:
-        settings = current_settings()
-        env = build_subprocess_env(settings)
-        finalize_configuration(env, settings, log_line)
-        write_gateway_runtime_env(env, settings)
+        prepare_gateway()
         return 0
 
     settings = current_settings()
@@ -1609,6 +1611,11 @@ def main() -> int:
             return 0 if _SHUTDOWN.is_set() else 1
 
     if _SHUTDOWN.is_set():
+        return 0
+    if "--prepare" in sys.argv[1:]:
+        # The native launcher owns the PID and starts the child only after this
+        # one-shot installer has published a complete environment.
+        prepare_gateway()
         return 0
     if exec_lightweight_watchdog():
         return 0

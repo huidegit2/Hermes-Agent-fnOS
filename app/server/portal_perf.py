@@ -314,7 +314,10 @@ def _gzip_bytes(raw: bytes) -> bytes:
     return comp.compress(raw) + comp.flush()
 
 
-def _resolve_precompressed_asset(web_dist: Path, path: str) -> tuple[Path, str, bytes] | None:
+_native_asset = None
+
+
+def _resolve_precompressed_asset(web_dist: Path, path: str):
     matched_prefix = ""
     cache_control = b""
     for prefix, cc in _PRECOMPRESS_ROOTS:
@@ -332,6 +335,12 @@ def _resolve_precompressed_asset(web_dist: Path, path: str) -> tuple[Path, str, 
     if not media_type:
         return None
     sub_dir = matched_prefix.strip("/")
+    if _native_asset is not None:
+        try:
+            asset = _native_asset.resolve(web_dist, path[1:])
+            return (asset, media_type, cache_control) if asset is not None else None
+        except (AttributeError, TypeError, RuntimeError, OSError):
+            pass  # Incompatible extension: keep the Python serving path.
     try:
         root_dir = (web_dist / sub_dir).resolve()
         orig = (root_dir / rel).resolve()
@@ -594,13 +603,19 @@ class FnOSWebPerfMiddleware:
         self,
         scope,
         send,
-        gz_path: Path,
+        source,
         media_type: str,
         cache_control: bytes,
         req_headers: list[tuple[bytes, bytes]],
     ) -> None:
-        st = gz_path.stat()
-        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}-gz"'.encode("ascii")
+        native = not isinstance(source, Path)
+        if native:
+            # The Rust resolver pins the opened inode across an app update.
+            size, mtime, key = source.size, source.mtime_ns, source.identity
+        else:
+            st = source.stat()
+            size, mtime, key = st.st_size, st.st_mtime_ns, source
+        etag = f'"{mtime:x}-{size:x}-gz"'.encode("ascii")
         inm = _get_header(req_headers, b"if-none-match")
         base_headers = [
             (b"content-type", media_type.encode("ascii")),
@@ -614,27 +629,30 @@ class FnOSWebPerfMiddleware:
             await send({"type": "http.response.body", "body": b"", "more_body": False})
             return
 
-        headers = base_headers + [(b"content-length", str(st.st_size).encode("ascii"))]
+        headers = base_headers + [(b"content-length", str(size).encode("ascii"))]
         await send({"type": "http.response.start", "status": 200, "headers": headers})
         if scope.get("method") == "HEAD":
             await send({"type": "http.response.body", "body": b"", "more_body": False})
             return
 
         # Fast-path 1: hot in-memory LRU hit (0 disk reads, 0 thread hops).
-        cached = self._asset_cache.get(gz_path, st.st_mtime_ns, st.st_size)
+        cached = self._asset_cache.get(key, mtime, size)
         if cached is not None:
             await send({"type": "http.response.body", "body": cached, "more_body": False})
             return
 
         # Fast-path 2: single-shot read + populate memory LRU for assets <= single cap.
-        if st.st_size <= _STATIC_MEM_SINGLE_MAX_BYTES:
-            data = await asyncio.to_thread(gz_path.read_bytes)
-            self._asset_cache.put(gz_path, st.st_mtime_ns, st.st_size, data)
+        if size <= _STATIC_MEM_SINGLE_MAX_BYTES:
+            if native:
+                data = await asyncio.to_thread(source.read, size)
+            else:
+                data = await asyncio.to_thread(source.read_bytes)
+            self._asset_cache.put(key, mtime, size, data)
             await send({"type": "http.response.body", "body": data, "more_body": False})
             return
 
         # Large fallback: 512 KiB chunks.
-        fh = await asyncio.to_thread(gz_path.open, "rb")
+        fh = source if native else await asyncio.to_thread(source.open, "rb")
         try:
             chunk = await asyncio.to_thread(fh.read, _CHUNK_SIZE)
             if not chunk:
@@ -645,7 +663,8 @@ class FnOSWebPerfMiddleware:
                 await send({"type": "http.response.body", "body": chunk, "more_body": bool(next_chunk)})
                 chunk = next_chunk
         finally:
-            await asyncio.to_thread(fh.close)
+            if not native:
+                await asyncio.to_thread(fh.close)
 
     async def __call__(self, scope, receive, send) -> None:
         if scope.get("type") != "http":
@@ -1083,26 +1102,31 @@ class _LazyPerfFinder(importlib.abc.MetaPathFinder):
 
 def install_gateway_perf() -> None:
     """Called by the packaged virtualenv .pth hook. Zero eager import overhead."""
-    if "gateway" not in sys.argv or os.environ.get("HERMES_FNOS_WEB_PERF", "1") == "0":
+    global _native_asset
+    if "gateway" not in sys.argv or any(isinstance(f, _LazyPerfFinder) for f in sys.meta_path):
         return
-    _install_uvloop_if_available()
-
-    lifecycle_mod = sys.modules.get("hermes_cli.web_server_lifecycle")
-    if lifecycle_mod is not None:
-        _on_lifecycle_loaded(lifecycle_mod)
-
-    web_mod = sys.modules.get("hermes_cli.web_server")
-    if web_mod is not None:
-        _on_web_server_loaded(web_mod)
-
-    if lifecycle_mod is not None and web_mod is not None:
-        return
-
-    if not any(isinstance(f, _LazyPerfFinder) for f in sys.meta_path):
-        finder = _LazyPerfFinder()
-        if lifecycle_mod is not None:
-            finder._remaining.pop("hermes_cli.web_server_lifecycle", None)
-        if web_mod is not None:
-            finder._remaining.pop("hermes_cli.web_server", None)
-        if finder._remaining:
-            sys.meta_path.insert(0, finder)
+    finder = _LazyPerfFinder()
+    web = os.environ.get("HERMES_FNOS_WEB_PERF", "1") != "0"
+    if web:
+        _install_uvloop_if_available()
+    else:
+        finder._remaining.clear()
+    catalog = os.environ.get("HERMES_FNOS_NATIVE_CATALOG", "1") == "1"
+    static = web and os.environ.get("HERMES_FNOS_NATIVE_WEB", "0") == "1"
+    if catalog or static:
+        try:
+            import _hermes_fnos_native as bridge
+            native = bridge.load_extension()
+            if static:
+                _native_asset = getattr(native, "Asset", None)
+            if catalog and native is not None:
+                import _hermes_fnos_lowmem as lowmem
+                finder._remaining["agent.models_dev"] = lambda mod: bridge.install_catalog(mod, native, lowmem)
+        except ImportError:
+            pass
+    for name in list(finder._remaining):
+        mod = sys.modules.get(name)
+        if mod is not None:
+            finder._remaining.pop(name)(mod)
+    if finder._remaining:
+        sys.meta_path.insert(0, finder)

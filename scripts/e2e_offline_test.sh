@@ -25,6 +25,13 @@ cp -a "$ROOT/app/server/"*.{py,html,css} "$APP_DIR/server/"
 cp -a "$ROOT/app/ui/config" "$ROOT/app/ui/images" "$APP_DIR/ui/"
 cp -a "$ROOT/app/scripts/install.sh" "$ROOT/app/scripts/watchdog.sh" "$APP_DIR/scripts/"
 cp -a "$ROOT/app/runtime/lowmem/sitecustomize.py" "$APP_DIR/runtime/lowmem/"
+EXPECTED_SUP=bash
+if [ "${HERMES_BUILD_NATIVE:-1}" = 1 ]; then
+    bash "$ROOT/scripts/build_native.sh" x86 "$APP_DIR"
+    if [ "${HERMES_FNOS_NATIVE_WATCHDOG:-1}" = 1 ]; then
+        EXPECTED_SUP=hermes-fnos
+    fi
+fi
 if [[ "$SEED_TAR" == *.xz ]]; then
     ln -s "$SEED_TAR" "$APP_DIR/seed/hermes-seed.tar.xz"
 else
@@ -98,7 +105,10 @@ SUP_RSS_KB="$(awk '/VmRSS:/ {print $2}' "/proc/$SUP_PID/status" 2>/dev/null || e
 CHILD_PID="$(cat "$VAR_DIR/gateway-child.pid" 2>/dev/null || true)"
 CHILD_RSS_KB="$(awk '/VmRSS:/ {print $2}' "/proc/$CHILD_PID/status" 2>/dev/null || echo 0)"
 echo "    ✓ 守护进程 PID=$SUP_PID comm=$SUP_COMM RSS=$((SUP_RSS_KB / 1024)) MB | Gateway PID=$CHILD_PID RSS=$((CHILD_RSS_KB / 1024)) MB"
-[ "$SUP_COMM" = "bash" ] || { echo "✗ 守护进程未成功交接为轻量 bash (当前 comm=$SUP_COMM)!" >&2; exit 1; }
+[ "$SUP_COMM" = "$EXPECTED_SUP" ] || { echo "✗ 守护进程应为 $EXPECTED_SUP (当前 comm=$SUP_COMM)!" >&2; exit 1; }
+if [ "${HERMES_BUILD_NATIVE:-1}" = 1 ] && [ "${HERMES_FNOS_NATIVE_CATALOG:-1}" = 1 ]; then
+    grep -q '_fnos_catalog.abi3.so' "/proc/$CHILD_PID/maps" || { echo 'Gateway 未载入原生扩展' >&2; exit 1; }
+fi
 
 TRIM_APPDEST="$APP_DIR" TRIM_PKGVAR="$VAR_DIR" bash "$ROOT/cmd/main" status
 TRIM_APPDEST="$APP_DIR" TRIM_PKGVAR="$VAR_DIR" bash "$ROOT/cmd/main" stop

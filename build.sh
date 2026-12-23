@@ -52,7 +52,7 @@ for icon in ICON.PNG ICON_256.PNG app/ui/images/icon_64.png app/ui/images/icon_2
     [ -f "$icon" ] || { echo "缺少必需图标: $icon" >&2; exit 1; }
 done
 for required in manifest config/privilege config/resource app/ui/config \
-    app/server/{supervisor,portal_auth,portal_theme,portal_perf,uninstall}.py \
+    app/server/{supervisor,portal_auth,portal_theme,portal_perf,portal_native,uninstall}.py \
     app/server/{login.html,progress.html,portal.css} app/scripts/{install,watchdog}.sh \
     app/runtime/lowmem/sitecustomize.py cmd/main cmd/uninstall_init wizard/{install,config,uninstall}; do
     [ -e "$required" ] || { echo "缺少打包必需项: $required" >&2; exit 1; }
@@ -160,6 +160,9 @@ for p in targets:
 PY
 
 mkdir -p "$STAGE_DIR/app/runtime/bin" "$STAGE_DIR/app/runtime/lib"
+if [ "${HERMES_BUILD_NATIVE:-1}" = 1 ]; then
+    bash "$ROOT/scripts/build_native.sh" "$PLATFORM" "$STAGE_DIR/app"
+fi
 cp "$UV_CACHE_DIR/uv" "$STAGE_DIR/app/runtime/bin/uv"
 [ -f "$UV_CACHE_DIR/uvx" ] && cp "$UV_CACHE_DIR/uvx" "$STAGE_DIR/app/runtime/bin/uvx"
 

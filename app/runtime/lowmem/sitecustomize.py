@@ -69,6 +69,9 @@ def _verified_registry_file(mod, cache):
 
     try:
         path = mod._get_cache_path()
+        verify_snapshot = getattr(cache, "_fnos_verified_file", None)
+        if verify_snapshot is not None:
+            return verify_snapshot(path)
         with path.open("rb") as stream:
             before = os.fstat(stream.fileno())
             if stream.read(1) != b"{":

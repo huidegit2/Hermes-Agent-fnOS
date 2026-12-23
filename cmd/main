@@ -71,12 +71,21 @@ start_app() {
         fi
     fi
 
-    echo "[hermes-fnos] Starting supervisor ($PY_BIN $APP_DIR/server/supervisor.py)" >> "$LOG_FILE" 2>/dev/null || true
+    local native="$APP_DIR/runtime/bin/hermes-fnos"
+    local -a launcher=("$PY_BIN" "$APP_DIR/server/supervisor.py")
+    if [ "${HERMES_FNOS_NATIVE_WATCHDOG:-1}" = 1 ] && [ -x "$native" ]; then
+        if "$native" --check >> "$LOG_FILE" 2>&1; then
+            launcher=("$native")
+        else
+            printf '%s\n' '[hermes-fnos] Native launcher unavailable, using Python/Bash' >> "$LOG_FILE"
+        fi
+    fi
+    echo "[hermes-fnos] Starting supervisor (${launcher[*]})" >> "$LOG_FILE" 2>/dev/null || true
     HERMES_APP_DIR="$APP_DIR" \
     TRIM_PKGVAR="$VAR_DIR" \
     TRIM_DATA_SHARE_PATHS="${TRIM_DATA_SHARE_PATHS:-}" \
     TRIM_DATA_ACCESSIBLE_PATHS="${TRIM_DATA_ACCESSIBLE_PATHS:-}" \
-    nohup "$PY_BIN" "$APP_DIR/server/supervisor.py" >> "$LOG_FILE" 2>&1 < /dev/null &
+    nohup "${launcher[@]}" >> "$LOG_FILE" 2>&1 < /dev/null &
 
     local pid=$!
     echo "$pid" > "$PID_FILE" 2>/dev/null || true

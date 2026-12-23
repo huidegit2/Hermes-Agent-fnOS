@@ -62,7 +62,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Resolve version
         id: meta
@@ -92,8 +92,16 @@ jobs:
           echo "version=$REQ" >> "$GITHUB_OUTPUT"
           echo "Building Hermes Agent fnOS v$REQ"
 
-      - name: Run unit tests
-        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Prepare Linux native toolchain (glibc 2.31)
+        run: bash scripts/ci_native_toolchain.sh
+
+      - name: Run Rust and Python tests with native bindings
+        env:
+          FNOS_TEST_APP: ${{ runner.temp }}/native-app
+        run: |
+          cargo test --locked --manifest-path native/Cargo.toml
+          bash scripts/build_native.sh x86 "$FNOS_TEST_APP"
+          python3 -m unittest discover -s tests -p 'test_*.py' -v
 
       - name: Prepare optional fnOS developer signing certificate
         id: sign-prep
@@ -167,13 +175,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Download prebuilt static dist-webapp
         uses: actions/download-artifact@v4
         with:
           name: webapp-dist-${{ needs.build-full-and-frontend.outputs.version }}
           path: ${{ runner.temp }}/hermes-build-cache
+
+      - name: Prepare Linux native toolchain (glibc 2.31)
+        run: bash scripts/ci_native_toolchain.sh
 
       - name: Prepare optional fnOS developer signing certificate
         id: sign-prep
@@ -216,16 +227,40 @@ jobs:
           compression-level: 0
           retention-days: 14
 
+  verify-slim:
+    name: Test packaged runtime (${{ matrix.arch }})
+    needs: build-slim
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            runner: ubuntu-24.04
+          - arch: arm
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: fpk-slim-${{ matrix.arch }}
+          path: dist
+      - name: Load packaged extension and exercise the supervisor on the target CPU
+        run: bash scripts/test_slim_fpk.sh dist/*.fpk
+
   publish-release:
     name: Publish GitHub Release
     if: ${{ !inputs.dry_run }}
-    needs: [build-full-and-frontend, build-slim]
+    needs: [build-full-and-frontend, build-slim, verify-slim]
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Download all FPK artifacts
         uses: actions/download-artifact@v4
