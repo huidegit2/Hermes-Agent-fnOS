@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
@@ -13,6 +14,7 @@ import tempfile
 import time
 import types
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 PERF_PATH = ROOT / "app" / "server" / "portal_perf.py"
@@ -29,13 +31,14 @@ def load_module(name: str, path: Path):
 
 
 async def call_asgi(app, method: str, path: str, headers: list[tuple[bytes, bytes]] | None = None):
+    path, _, query = path.partition("?")
     scope = {
         "type": "http",
         "http_version": "1.1",
         "method": method,
         "path": path,
         "raw_path": path.encode("ascii"),
-        "query_string": b"",
+        "query_string": query.encode("ascii"),
         "headers": headers or [],
     }
     sent: list[dict] = []
@@ -585,7 +588,16 @@ class TestPortalPerf(unittest.TestCase):
             fake_mdev._models_dev_refresh_in_flight = True
             self.assertFalse(lowmem.evict_idle_models_dev_cache(60.0))
             fake_mdev._models_dev_refresh_in_flight = False
-            self.assertTrue(lowmem.evict_idle_models_dev_cache(60.0))
+            with tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "models_dev_cache.json"
+                fake_mdev._get_cache_path = lambda: path
+                self.assertFalse(lowmem.evict_idle_models_dev_cache(60.0))
+                for invalid in ('{"broken":', '{"older":{}}'):
+                    path.write_text(invalid, encoding="utf-8")
+                    self.assertFalse(lowmem.evict_idle_models_dev_cache(60.0))
+                    self.assertIn("openai", fake_mdev._models_dev_cache)
+                path.write_text(json.dumps(fake_mdev._models_dev_cache, separators=(",", ":")), encoding="utf-8")
+                self.assertTrue(lowmem.evict_idle_models_dev_cache(60.0))
             self.assertEqual(fake_mdev._models_dev_cache, {})
             self.assertEqual(fake_mdev._models_dev_cache_time, 0)
         finally:
@@ -594,6 +606,220 @@ class TestPortalPerf(unittest.TestCase):
                     sys.modules.pop(k, None)
                 else:
                     sys.modules[k] = v
+
+
+class TestCacheRegressions(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.perf = load_module("fnos_perf_regressions", PERF_PATH)
+        self.perf._schedule_post_heavy_trim = lambda: None
+        self.calls = 0
+        self.value = b"old"
+
+        async def backend(scope, receive, send):
+            self.calls += 1
+            await self.reply(send, self.value if scope["method"] != "HEAD" else b"")
+
+        self.mw = self.perf.FnOSWebPerfMiddleware(backend)
+
+    async def reply(self, send, body):
+        await send({"type": "http.response.start", "status": 200,
+                    "headers": [(b"content-type", b"application/json")]})
+        await send({"type": "http.response.body", "body": body})
+
+    async def get(self, path):
+        return (await call_asgi(self.mw, "GET", path))[2]
+
+    async def test_refresh_detaches_old_producer_and_waiters(self):
+        path = "/api/model/options"
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def backend(scope, receive, send):
+            snapshot = self.value
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+            if scope["query_string"] == b"refresh=1":
+                self.value = snapshot = b"new"
+            await self.reply(send, snapshot)
+
+        self.mw.app = backend
+        old = asyncio.create_task(self.get(path))
+        await asyncio.wait_for(entered.wait(), 2)
+        waiter = asyncio.create_task(self.get(path))
+        await asyncio.sleep(0)
+        try:
+            self.assertEqual(await self.get(path + "?refresh=1"), b"new")
+            self.assertEqual(await asyncio.wait_for(waiter, 2), b"new")
+        finally:
+            release.set()
+        self.assertEqual(await old, b"old")
+        self.assertEqual(await self.get(path), b"new")
+
+    async def test_write_clears_reads_started_before_commit(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def backend(scope, receive, send):
+            if scope["method"] == "POST":
+                entered.set()
+                await release.wait()
+                self.value = b"updated"
+            await self.reply(send, self.value)
+
+        self.mw.app = backend
+        write = asyncio.create_task(call_asgi(self.mw, "POST", "/api/config"))
+        await asyncio.wait_for(entered.wait(), 2)
+        self.assertEqual(await self.get("/api/config"), b"old")
+        release.set()
+        await write
+        self.assertEqual(await self.get("/api/config"), b"updated")
+
+    async def test_live_routes_and_independent_ttl_switches(self):
+        for path in ("/api/local-models/status", "/api/webapp-access/status",
+                     "/api/messaging/platforms", "/api/tools/computer-use/status"):
+            self.value = b"loading"
+            self.assertEqual(await self.get(path), b"loading")
+            self.value = b"done"
+            self.assertEqual(await self.get(path), b"done")
+        self.perf._BOOT_API_CACHE_TTL_S = 0
+        for path in ("/api/skills", "/api/models", "/api/analytics/models", "/api/dashboard/themes"):
+            self.assertEqual(self.perf._route_cache_ttl(path), 0)
+        self.assertGreater(self.perf._route_cache_ttl("/api/model/options"), 0)
+        self.perf._BOOT_API_CACHE_TTL_S = 15
+        self.perf._MODEL_API_CACHE_TTL_S = 0
+        for path in ("/api/model/options", "/api/model/auxiliary", "/api/config/defaults"):
+            self.assertEqual(self.perf._route_cache_ttl(path), 0)
+        self.assertGreater(self.perf._route_cache_ttl("/api/skills"), 0)
+
+    async def test_named_profile_and_current_home(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            work = base / "secondary"
+            work.mkdir()
+            profiles = types.SimpleNamespace(_resolve_profile_dir=lambda name: {"work": work}[name])
+            current = types.SimpleNamespace(get_hermes_home=lambda: base)
+            with patch.dict(sys.modules, {"hermes_cli.web_server_profiles": profiles, "hermes_constants": current}):
+                path = "/api/config?profile=work"
+                self.assertEqual(await self.get(path), b"old")
+                self.value = b"new"
+                self.assertEqual(await self.get(path), b"old")
+                (work / "config.yaml").touch()
+                self.assertEqual(await self.get(path), b"new")
+                self.assertEqual(await self.get("/api/config"), b"new")
+                current.get_hermes_home = lambda: work
+                self.value = b"changed"
+                self.assertEqual(await self.get("/api/config"), b"changed")
+                await self.get("/api/config?profile=missing")
+                self.value = b"uncached"
+                self.assertEqual(await self.get("/api/config?profile=missing"), b"uncached")
+
+    async def test_timeout_short_http_ttl_probe_retry_and_manual_refresh(self):
+        results = iter([0, 128000, 240000, 360000])
+        models = types.SimpleNamespace(_bounded_context_length_probe=lambda *args: next(results))
+        with patch.dict(sys.modules, {"hermes_cli.web_routers.models": models}):
+            self.perf._patch_model_info_probe()
+        clock = types.SimpleNamespace(monotonic=lambda: 100.0)
+        self.perf.time = clock
+        path = "/api/model/info"
+
+        async def backend(scope, receive, send):
+            if scope["path"] == "/api/model/options":
+                await self.reply(send, b"{}")
+                return
+            length = models._bounded_context_length_probe("m", {}, "url", "provider")
+            await self.reply(send, json.dumps({"auto_context_length": length}).encode())
+
+        self.mw.app = backend
+        self.assertEqual(json.loads(await self.get(path))["auto_context_length"], 0)
+        clock.monotonic = lambda: 106.0
+        self.assertEqual(json.loads(await self.get(path))["auto_context_length"], 128000)
+        clock.monotonic = lambda: 200.0
+        self.assertEqual(json.loads(await self.get(path))["auto_context_length"], 128000)
+        self.assertEqual(json.loads(await self.get(path + "?refresh=1"))["auto_context_length"], 240000)
+        self.assertEqual(json.loads(await self.get(path))["auto_context_length"], 240000)
+        await self.get("/api/model/options?refresh=1")
+        self.assertEqual(json.loads(await self.get(path))["auto_context_length"], 360000)
+
+    async def test_probe_tracks_named_profile_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            values = iter([64000, 128000])
+            models = types.SimpleNamespace(_bounded_context_length_probe=lambda *args: next(values))
+            profiles = types.SimpleNamespace(_resolve_profile_dir=lambda name: home)
+            with patch.dict(sys.modules, {"hermes_cli.web_routers.models": models,
+                                          "hermes_cli.web_server_profiles": profiles}):
+                self.perf._patch_model_info_probe()
+                probe = models._bounded_context_length_probe
+                args = ("m", {}, "url", "provider", "work")
+                self.assertEqual(probe(*args), 64000)
+                self.assertEqual(probe(*args), 64000)
+                (home / "auth.json").touch()
+                self.assertEqual(probe(*args), 128000)
+
+    async def test_byte_cap_lru_and_idle_expiry(self):
+        self.perf._READ_CACHE_MAX_BYTES = 6
+        self.perf._READ_CACHE_SWEEP_S = 0.01
+        self.perf.time = types.SimpleNamespace(monotonic=lambda: 100.0)
+        for k in (1, 2, 1, 3):
+            await self.get(f"/api/config?id={k}")
+        self.assertEqual(self.calls, 3)
+        self.assertEqual([key[1] for key in self.mw._read_cache], [b"id=1", b"id=3"])
+        self.perf.time.monotonic = lambda: 200.0
+        await asyncio.sleep(0.04)
+        self.assertFalse(self.mw._read_cache)
+        self.assertIsNone(self.mw._sweep_handle)
+
+    async def test_head_never_seeds_empty_get_and_matches_encoding(self):
+        for size in (7, 2000):
+            path = f"/api/config?n={size}"
+            self.value = b"x" * size
+            await call_asgi(self.mw, "HEAD", path)
+            self.assertEqual(await self.get(path), self.value)
+            for headers in ([], [(b"accept-encoding", b"gzip")]):
+                _, get_headers, body = await call_asgi(self.mw, "GET", path, headers)
+                _, head_headers, empty = await call_asgi(self.mw, "HEAD", path, headers)
+                self.assertEqual(empty, b"")
+                self.assertEqual(head_headers, get_headers)
+                self.assertEqual(int(head_headers[b"content-length"]), len(body))
+
+    async def test_docs_removed_without_removing_custom_routes(self):
+        routes = [types.SimpleNamespace(name=name, path=path) for name, path in (
+            ("openapi", "/schema"), ("swagger_ui_html", "/docs"), ("redoc_html", "/redoc"),
+            ("swagger_ui_redirect", "/redirect"), ("custom", "/docs"), ("openapi", "/custom"),
+        )]
+        app = types.SimpleNamespace(routes=routes, openapi_url="/schema", docs_url="/docs",
+                                    redoc_url="/redoc", swagger_ui_oauth2_redirect_url="/redirect")
+        with patch.dict(os.environ, HERMES_FNOS_KEEP_OPENAPI="1"):
+            self.perf._trim_fastapi_openapi(app)
+        self.assertEqual(len(routes), 6)
+        self.perf._trim_fastapi_openapi(app)
+        self.assertEqual([r.path for r in routes], ["/docs", "/custom"])
+
+    async def test_only_one_cold_registry_load(self):
+        import threading
+        lowmem = load_module("fnos_lowmem_regressions", LOWMEM_PATH)
+        registry = types.SimpleNamespace(_models_dev_cache={})
+        loads = []
+        started, release = threading.Event(), threading.Event()
+
+        def fetch(force_refresh=False, *, allow_network=True):
+            if not registry._models_dev_cache:
+                loads.append(allow_network)
+                started.set()
+                if not release.wait(3):
+                    raise TimeoutError("cold load not released")
+                registry._models_dev_cache = {"models": {}}
+            return registry._models_dev_cache
+
+        registry.fetch_models_dev = fetch
+        with patch.dict(sys.modules, {"agent.models_dev": registry}):
+            lowmem._ensure_models_dev_access_hook()
+            tasks = [asyncio.create_task(asyncio.to_thread(registry.fetch_models_dev, allow_network=flag))
+                     for flag in (True, False, True)]
+            self.assertTrue(await asyncio.to_thread(started.wait, 2))
+            release.set()
+            values = await asyncio.gather(*tasks)
+            self.assertEqual(loads, [False])
+            self.assertTrue(all(value is values[0] for value in values))
 
 
 def os_urandom_like(n: int) -> bytes:

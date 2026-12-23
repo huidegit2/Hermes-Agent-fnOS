@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from contextvars import Context
 import ctypes
 import gc
 import gzip
 import hashlib
 import importlib.abc
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
@@ -83,7 +85,10 @@ _STATUS_CACHE_TTL_S = float(os.environ.get("HERMES_FNOS_STATUS_CACHE_TTL", "4.0"
 _BOOT_API_CACHE_TTL_S = float(os.environ.get("HERMES_FNOS_BOOT_CACHE_TTL", "15.0") or "15.0")
 _MODEL_API_CACHE_TTL_S = float(os.environ.get("HERMES_FNOS_MODEL_CACHE_TTL", "60.0") or "60.0")
 _MODEL_PROBE_CACHE_TTL_S = 600.0
+_MODEL_PROBE_GENERATION = 0
 _READ_CACHE_MAX_ENTRIES = 96
+_READ_CACHE_MAX_BYTES = 12 * 1024 * 1024
+_READ_CACHE_SWEEP_S = 60.0
 _READ_CACHE_MAX_BODY_BYTES = 4 * 1024 * 1024  # 4 MiB per cached response
 
 _STATIC_MEM_CACHE_MAX_BYTES = max(
@@ -103,36 +108,7 @@ _HEAVY_TRIM_ROUTES: frozenset[str] = frozenset({
     "/api/config/schema",
 })
 
-# Routes whose cached payloads depend on config.yaml / .env / auth.json on disk.
-_CONFIG_SENSITIVE_ROUTES: frozenset[str] = frozenset({
-    "/api/status",
-    "/api/ui-preferences",
-    "/api/config",
-    "/api/config/issues",
-    "/api/config/schema",
-    "/api/env",
-    "/api/profiles",
-    "/api/profiles/active",
-    "/api/webapp-access/status",
-    "/api/model/options",
-    "/api/model/info",
-    "/api/model/auxiliary",
-    "/api/model/moa",
-    "/api/providers/oauth",
-    "/api/providers/custom-endpoints",
-    "/api/delegation/routing",
-    "/api/local-models/status",
-    "/api/local-models/hardware",
-    "/api/tools/toolsets",
-    "/api/tools/terminal/backends",
-    "/api/tools/computer-use/status",
-    "/api/messaging/platforms",
-    "/api/mcp/servers",
-    "/api/audio/voice-config",
-    "/api/skills",
-    "/api/dashboard/plugins",
-    "/api/dashboard/plugins/catalog",
-})
+_MODEL_REFRESH_PATHS = frozenset({"/api/model/info", "/api/model/options"})
 
 _TRUTHY_QUERY_VALUES = frozenset({"1", "true", "yes", "on"})
 
@@ -152,69 +128,69 @@ def _is_refresh_query(query_string: bytes) -> bool:
 def _route_cache_ttl(path: str) -> float:
     if path == "/api/status":
         return _STATUS_CACHE_TTL_S
-    if _BOOT_API_CACHE_TTL_S <= 0 and _MODEL_API_CACHE_TTL_S <= 0:
-        return 0.0
-    # Pure static defaults (never changes within a process lifetime)
+    # Runtime status (local progress, web access, messaging, computer use) must stay live.
     if path == "/api/config/defaults":
-        return max(_MODEL_API_CACHE_TTL_S, 300.0)
-    # Model Settings heavy routes (live network probes, 7 MB models_dev catalog, OAuth scan)
+        return max(_MODEL_API_CACHE_TTL_S, 300.0) if _MODEL_API_CACHE_TTL_S > 0 else 0.0
     if path in (
-        "/api/model/options",
-        "/api/model/info",
-        "/api/providers/oauth",
-        "/api/local-models/status",
-        "/api/local-models/hardware",
-        "/api/tools/terminal/backends",
-        "/api/tools/computer-use/status",
-        "/api/tools/toolsets",
-        "/api/config/schema",
-        "/api/dashboard/themes",
-        "/api/cron/blueprints",
+        "/api/model/options", "/api/model/info", "/api/providers/oauth",
+        "/api/local-models/hardware", "/api/tools/terminal/backends",
+        "/api/tools/toolsets", "/api/config/schema", "/api/cron/blueprints",
     ):
-        return _MODEL_API_CACHE_TTL_S
-    # Settings & secondary tabs (medium TTL, config/auth mtime & write invalidated)
+        return max(_MODEL_API_CACHE_TTL_S, 0.0)
+    if path in ("/api/model/auxiliary", "/api/model/moa", "/api/providers/custom-endpoints", "/api/delegation/routing"):
+        return max(0.0, min(_MODEL_API_CACHE_TTL_S, 30.0))
+    if _BOOT_API_CACHE_TTL_S <= 0:
+        return 0.0
     if path in (
-        "/api/model/auxiliary",
-        "/api/model/moa",
-        "/api/providers/custom-endpoints",
-        "/api/delegation/routing",
-        "/api/messaging/platforms",
-        "/api/mcp/servers",
-        "/api/audio/voice-config",
-        "/api/skills",
-        "/api/dashboard/plugins",
-        "/api/dashboard/plugins/catalog",
-        "/api/models",
-        "/api/analytics/models",
+        "/api/mcp/servers", "/api/audio/voice-config", "/api/skills",
+        "/api/dashboard/plugins", "/api/dashboard/plugins/catalog", "/api/dashboard/themes",
+        "/api/models", "/api/analytics/models",
     ):
         return max(_BOOT_API_CACHE_TTL_S, 30.0)
-    # Fast-changing boot & config views
     if path in (
-        "/api/ui-preferences",
-        "/api/config",
-        "/api/config/issues",
-        "/api/env",
-        "/api/profiles",
-        "/api/profiles/active",
-        "/api/webapp-access/status",
+        "/api/ui-preferences", "/api/config", "/api/config/issues", "/api/env",
+        "/api/profiles", "/api/profiles/active",
     ):
         return _BOOT_API_CACHE_TTL_S
     return 0.0
 
 
-def _config_mtime_token() -> tuple[int, int, int]:
-    """Cheap (~3us) mtime stamp for config.yaml + .env + auth.json so CLI/WS edits bypass cache."""
-    home = os.environ.get("HERMES_HOME", "").strip()
-    if not home:
-        return (0, 0, 0)
-    base = Path(home)
+_ConfigStamp = tuple[str, int, int, int]
+
+
+def _config_mtime_token(profile: str | None = None) -> _ConfigStamp | None:
+    """Use the gateway's own profile resolver. Never guess a named profile's directory."""
+    name = (profile or "").strip()
+    try:
+        if name and name.lower() != "current":
+            from hermes_cli.web_server_profiles import _resolve_profile_dir
+            base = _resolve_profile_dir(name)
+        else:
+            current_home = getattr(sys.modules.get("hermes_constants"), "get_hermes_home", None)
+            home = current_home() if current_home else os.environ.get("HERMES_HOME", "")
+            if not home:
+                return ("", 0, 0, 0)
+            base = Path(home)
+    except Exception:
+        # Unknown profile or changed upstream API: leave validation to the route.
+        return None
     stamps: list[int] = []
     for fname in ("config.yaml", ".env", "auth.json"):
         try:
             stamps.append(os.stat(base / fname).st_mtime_ns)
-        except OSError:
+        except FileNotFoundError:
             stamps.append(0)
-    return (stamps[0], stamps[1], stamps[2])
+        except OSError:
+            return None
+    return (str(base), stamps[0], stamps[1], stamps[2])
+
+
+def _model_info_resolved(body: bytes) -> bool:
+    # A timed-out probe also needs to bypass the outer HTTP cache.
+    try:
+        return json.loads(body).get("auto_context_length", 0) > 0
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
 _TRIM_LOCK = threading.Lock()
@@ -428,8 +404,9 @@ class FnOSWebPerfMiddleware:
         # Storing only gzipped bytes when compressible cuts cache RAM by ~80% on 4 GB NAS.
         self._read_cache: OrderedDict[
             tuple[str, bytes, str],
-            tuple[float, tuple[int, int, int], list[tuple[bytes, bytes]], bytes, bool],
+            tuple[float, _ConfigStamp, list[tuple[bytes, bytes]], bytes, bool],
         ] = OrderedDict()
+        self._sweep_handle: asyncio.TimerHandle | None = None
         self._inflight: dict[tuple[str, bytes, str], asyncio.Event] = {}
         self._asset_cache = _HotAssetCache(_STATIC_MEM_CACHE_MAX_BYTES, _STATIC_MEM_SINGLE_MAX_BYTES)
 
@@ -445,27 +422,53 @@ class FnOSWebPerfMiddleware:
         return (scope.get("path", ""), bytes(scope.get("query_string") or b""), h.hexdigest())
 
     def _invalidate_read_cache(self, path: str | None = None) -> None:
-        if path is None:
-            self._read_cache.clear()
-            return
-        for k in [key for key in self._read_cache if key[0] == path]:
-            self._read_cache.pop(k, None)
+        paths = _MODEL_REFRESH_PATHS if path in _MODEL_REFRESH_PATHS else {path}
+        for key in list(self._read_cache):
+            if path is None or key[0] in paths:
+                del self._read_cache[key]
+        # The event's identity is the generation token: wake waiters and detach
+        # old producers so they cannot repopulate a freshly invalidated entry.
+        for key in list(self._inflight):
+            if path is None or key[0] in paths:
+                self._inflight.pop(key).set()
 
-    def _lookup_read_cache(
-        self,
-        key: tuple[str, bytes, str],
-        path: str,
-        now: float,
-    ) -> tuple[list[tuple[bytes, bytes]], bytes, bool] | None:
+    def _prune_expired(self) -> None:
+        now = time.monotonic()
+        for key in [k for k, v in self._read_cache.items() if v[0] <= now]:
+            del self._read_cache[key]
+
+    def _schedule_sweep(self) -> None:
+        if self._read_cache and self._sweep_handle is None:
+            self._sweep_handle = asyncio.get_running_loop().call_later(
+                _READ_CACHE_SWEEP_S, self._sweep, context=Context()
+            )
+
+    def _sweep(self) -> None:
+        self._sweep_handle = None
+        self._prune_expired()
+        self._schedule_sweep()
+
+    def _store_read(self, key, ttl_s, stamp, headers, payload, is_gz) -> None:
+        if len(payload) > _READ_CACHE_MAX_BYTES:
+            return
+        self._prune_expired()
+        self._read_cache.pop(key, None)
+        # At most 96 entries; recompute on insertion rather than duplicate accounting
+        # in every invalidation, expiry, and replacement path.
+        total = len(payload) + sum(len(entry[3]) for entry in self._read_cache.values())
+        while len(self._read_cache) >= _READ_CACHE_MAX_ENTRIES or total > _READ_CACHE_MAX_BYTES:
+            _, evicted = self._read_cache.popitem(last=False)
+            total -= len(evicted[3])
+        self._read_cache[key] = (time.monotonic() + ttl_s, stamp, headers, payload, is_gz)
+        self._schedule_sweep()
+
+    def _lookup_read_cache(self, key, stamp: _ConfigStamp):
         entry = self._read_cache.get(key)
         if entry is None:
             return None
         expires_at, cfg_stamp, headers, payload, is_gz = entry
-        if expires_at <= now:
-            self._read_cache.pop(key, None)
-            return None
-        if path in _CONFIG_SENSITIVE_ROUTES and cfg_stamp != _config_mtime_token():
-            self._read_cache.pop(key, None)
+        if expires_at <= time.monotonic() or cfg_stamp != stamp:
+            del self._read_cache[key]
             return None
         self._read_cache.move_to_end(key)
         return headers, payload, is_gz
@@ -481,25 +484,14 @@ class FnOSWebPerfMiddleware:
         wants_gzip: bool,
     ) -> None:
         out_headers = [kv for kv in headers if kv[0].lower() not in (b"content-length", b"content-encoding")]
-        if is_gz and wants_gzip and method == "GET":
-            out_body = payload
-            out_headers.append((b"content-encoding", b"gzip"))
+        if is_gz:
             out_headers = _append_vary_accept_encoding(out_headers)
-        elif is_gz:
-            out_body = b"" if method == "HEAD" else gzip.decompress(payload)
-        else:
-            out_body = b"" if method == "HEAD" else payload
-        if method == "HEAD" and is_gz and wants_gzip:
-            out_headers.append((b"content-encoding", b"gzip"))
-            out_headers = _append_vary_accept_encoding(out_headers)
-            content_len = len(payload)
-            out_body = b""
-        elif method == "HEAD" and is_gz:
-            content_len = len(gzip.decompress(payload))
-            out_body = b""
-        else:
-            content_len = len(out_body)
-        out_headers.append((b"content-length", str(content_len).encode("ascii")))
+            if wants_gzip:
+                out_headers.append((b"content-encoding", b"gzip"))
+            else:
+                payload = gzip.decompress(payload)
+        out_headers.append((b"content-length", str(len(payload)).encode("ascii")))
+        out_body = b"" if method == "HEAD" else payload
         await send({"type": "http.response.start", "status": 200, "headers": out_headers})
         await send({"type": "http.response.body", "body": out_body, "more_body": False})
 
@@ -516,22 +508,29 @@ class FnOSWebPerfMiddleware:
         ttl_s: float,
     ) -> None:
         key = self._read_cache_key(scope, req_headers)
-        hit = self._lookup_read_cache(key, path, time.monotonic())
-        if hit is not None:
-            await self._send_cached_response(send, hit[0], hit[1], hit[2], method=method, wants_gzip=wants_gzip)
-            return
-
-        # Single-flight coalescing: concurrent polls wait on one backend execution instead
-        # of piling up worker threads and starving the Python GIL on RK3566.
-        inflight = self._inflight.get(key)
-        if inflight is not None:
-            try:
-                await asyncio.wait_for(inflight.wait(), timeout=20.0)
-            except TimeoutError:
-                pass
-            hit = self._lookup_read_cache(key, path, time.monotonic())
+        profile = dict(parse_qsl(key[1].decode("utf-8", errors="replace"), keep_blank_values=True)).get("profile")
+        deadline = time.monotonic() + 20.0
+        while True:
+            cfg_stamp = _config_mtime_token(profile)
+            if cfg_stamp is None:
+                await self.app(scope, receive, send)
+                return
+            hit = self._lookup_read_cache(key, cfg_stamp)
             if hit is not None:
-                await self._send_cached_response(send, hit[0], hit[1], hit[2], method=method, wants_gzip=wants_gzip)
+                await self._send_cached_response(send, *hit, method=method, wants_gzip=wants_gzip)
+                return
+            # A cold HEAD may have no body; it must never seed an empty GET entry.
+            if method == "HEAD":
+                await self.app(scope, receive, send)
+                return
+            inflight = self._inflight.get(key)
+            if inflight is None:
+                break
+            try:
+                await asyncio.wait_for(inflight.wait(), timeout=deadline - time.monotonic())
+            except asyncio.TimeoutError:
+                # Do not replace a newer producer or cache this fallback response.
+                await self.app(scope, receive, send)
                 return
 
         done = asyncio.Event()
@@ -539,7 +538,6 @@ class FnOSWebPerfMiddleware:
         captured_status = 0
         captured_headers: list[tuple[bytes, bytes]] = []
         captured_chunks: list[bytes] = []
-        cfg_stamp = _config_mtime_token() if path in _CONFIG_SENSITIVE_ROUTES else (0, 0, 0)
 
         async def capture_send(message: dict) -> None:
             nonlocal captured_status, captured_headers
@@ -565,15 +563,10 @@ class FnOSWebPerfMiddleware:
                 content_type = _get_header(captured_headers, b"content-type")
                 should_store_gz = len(raw_body) >= _GZIP_MIN_BYTES and _is_compressible_type(content_type)
                 stored_payload = _gzip_bytes(raw_body) if should_store_gz else raw_body
-                while len(self._read_cache) >= _READ_CACHE_MAX_ENTRIES:
-                    self._read_cache.popitem(last=False)
-                self._read_cache[key] = (
-                    time.monotonic() + ttl_s,
-                    cfg_stamp,
-                    captured_headers,
-                    stored_payload,
-                    should_store_gz,
-                )
+                if self._inflight.get(key) is done:
+                    if path == "/api/model/info" and not _model_info_resolved(raw_body):
+                        ttl_s = min(ttl_s, 5.0)
+                    self._store_read(key, ttl_s, cfg_stamp, captured_headers, stored_payload, should_store_gz)
                 await self._send_cached_response(
                     send, captured_headers, stored_payload, should_store_gz, method=method, wants_gzip=wants_gzip
                 )
@@ -661,32 +654,37 @@ class FnOSWebPerfMiddleware:
 
         method = scope.get("method", "GET").upper()
         path = scope.get("path", "")
-        query_string = bytes(scope.get("query_string") or b"")
+        mutation = method in _MUTATING_METHODS and path.startswith(("/api/", "/auth/"))
+        refresh = method in ("GET", "HEAD") and _is_refresh_query(scope.get("query_string") or b"")
+        if mutation or refresh:
+            global _MODEL_PROBE_GENERATION
+            target = path if refresh else None
+            # Ordinary writes invalidate HTTP projections. Probe keys also track
+            # profile file changes, so unrelated POSTs need not trigger network I/O.
+            if refresh and path in _MODEL_REFRESH_PATHS:
+                _MODEL_PROBE_GENERATION += 1
+            self._invalidate_read_cache(target)
+            try:
+                await self._serve_http(scope, receive, send, method, path, bypass=True)
+            finally:
+                # A read started during a slow write can still have seen pre-commit data.
+                if refresh and path == "/api/model/options":
+                    _MODEL_PROBE_GENERATION += 1
+                self._invalidate_read_cache(target)
+            return
+        await self._serve_http(scope, receive, send, method, path)
+
+    async def _serve_http(self, scope, receive, send, method, path, *, bypass=False) -> None:
         req_headers = list(scope.get("headers") or [])
         wants_gzip = _accepts_gzip(req_headers)
-
-        # Mutating API/auth calls invalidate cached read projections immediately.
-        if method in _MUTATING_METHODS and (path.startswith("/api/") or path.startswith("/auth/")):
-            self._invalidate_read_cache()
-
-        # Explicit ?refresh=1 busts cached entries for this route and passes through live.
-        if method in ("GET", "HEAD"):
-            if _is_refresh_query(query_string):
-                self._invalidate_read_cache(path)
-            else:
-                ttl_s = _route_cache_ttl(path)
-                if ttl_s > 0:
-                    await self._handle_cached_read(
-                        scope,
-                        receive,
-                        send,
-                        req_headers,
-                        path=path,
-                        method=method,
-                        wants_gzip=wants_gzip,
-                        ttl_s=ttl_s,
-                    )
-                    return
+        if not bypass and method in ("GET", "HEAD"):
+            ttl_s = _route_cache_ttl(path)
+            if ttl_s > 0:
+                await self._handle_cached_read(
+                    scope, receive, send, req_headers, path=path, method=method,
+                    wants_gzip=wants_gzip, ttl_s=ttl_s,
+                )
+                return
 
         # Fast-path: zero-CPU precompressed static assets (.gz) + hot LRU memory cache.
         # Skip CSS when X-Forwarded-Prefix rewrite applies.
@@ -875,20 +873,25 @@ def _patch_model_info_probe() -> None:
         pass
 
     orig_probe = getattr(models_mod, "_bounded_context_length_probe", None)
-    if not callable(orig_probe) or getattr(orig_probe, "_fnos_cached", False):
+    if _MODEL_API_CACHE_TTL_S <= 0 or not callable(orig_probe) or getattr(orig_probe, "_fnos_cached", False):
         return
 
-    probe_cache: dict[tuple[str, str, str, str | None, tuple[int, int, int]], tuple[float, int]] = {}
+    probe_cache: dict[tuple[int, str, str, str, _ConfigStamp], tuple[float, int]] = {}
     probe_lock = threading.Lock()
 
     def _cached_probe(model: str, model_cfg, base_url: str, provider: str, profile=None) -> int:
-        key = (str(model or ""), str(base_url or ""), str(provider or ""), profile, _config_mtime_token())
+        stamp = _config_mtime_token(profile)
+        if stamp is None:
+            return orig_probe(model, model_cfg, base_url, provider, profile)
+        key = (_MODEL_PROBE_GENERATION, str(model or ""), str(base_url or ""), str(provider or ""), stamp)
         now = time.monotonic()
         with probe_lock:
             hit = probe_cache.get(key)
             if hit is not None and hit[0] > now:
                 return hit[1]
         val = orig_probe(model, model_cfg, base_url, provider, profile)
+        if not val or val <= 0:
+            return val
         with probe_lock:
             if len(probe_cache) >= 32:
                 probe_cache.clear()
@@ -903,13 +906,22 @@ def _trim_fastapi_openapi(fastapi_app) -> None:
     """Disable unused Swagger/OpenAPI JSON schema generation to save ~15-25 MiB on 4 GB NAS."""
     if os.environ.get("HERMES_FNOS_KEEP_OPENAPI", "0").strip().lower() in ("1", "true", "yes", "on"):
         return
-    try:
-        fastapi_app.openapi_url = None
-        fastapi_app.docs_url = None
-        fastapi_app.redoc_url = None
-        fastapi_app.openapi_schema = None
-    except Exception:
-        pass
+    # FastAPI.setup() already registered these routes before the gateway hook ran.
+    # Match both name and configured path so user-defined routes are not removed.
+    docs = {
+        "openapi": fastapi_app.openapi_url,
+        "swagger_ui_html": fastapi_app.docs_url,
+        "swagger_ui_redirect": getattr(fastapi_app, "swagger_ui_oauth2_redirect_url", None),
+        "redoc_html": fastapi_app.redoc_url,
+    }
+    routes = getattr(fastapi_app, "routes", [])
+    routes[:] = [route for route in routes if not (
+        getattr(route, "path", None) and docs.get(getattr(route, "name", None)) == route.path
+    )]
+    fastapi_app.openapi_url = None
+    fastapi_app.docs_url = None
+    fastapi_app.redoc_url = None
+    fastapi_app.openapi_schema = None
 
 
 def _tune_uvicorn_config(config) -> None:
