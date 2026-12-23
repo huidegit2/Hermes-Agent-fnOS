@@ -453,7 +453,7 @@ def update_release(
         f"同步上游 NousResearch/hermes-agent v{version}，发布 x86_64 与 ARM64 原生安装包。"
     )
     en = changelog_en.strip() or (
-        f"Synced with upstream NousResearch/hermes-agent v{version} for x86_64 and ARM64 fnOS."
+        f"Hermes Agent v{version.split('-', 1)[0]} packaged for x86_64 and ARM64 fnOS (build {version})."
     )
 
     releases[version] = {

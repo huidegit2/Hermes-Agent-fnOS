@@ -29,7 +29,7 @@ Hermes-Agent-fnOS/
 └── manifest                  # 飞牛应用元数据
 ```
 
-## Rust 原生运行时（开发分支）
+## Rust 原生运行时
 
 构建机需要 Rust stable（至少 1.89，含 Cargo）、Linux 链接器。安装端仍需要系统 Python 3 和 Bash，不需要 Rust。`HERMES_BUILD_NATIVE=0` 可以构建不包含原生组件的兼容包；测试兼容包时也设置该变量。默认构建不会在编译失败时悄悄跳过 Rust。
 
@@ -108,7 +108,7 @@ FNPACK_CERT=/path/to/developer.crt \
 
 ## 在 GitHub Actions 中开启自动签名
 
-默认未配置 Secrets 时，流水线会以 `--nosign` 构建并发布测试包；配置好以下两个 Repository Secrets 后，所有自动同步与 Release 产物都会**自动使用飞牛开发者证书签名**：
+默认未配置 Secrets 时，流水线会以 `--nosign` 构建未签名安装包。配置好以下两个 Repository Secrets 后，所有自动同步与 Release 产物都会**自动使用飞牛开发者证书签名**：
 
 进入仓库 **Settings → Secrets and variables → Actions → New repository secret**：
 

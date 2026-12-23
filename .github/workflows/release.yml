@@ -278,7 +278,7 @@ jobs:
           ls -lh release-assets/
           cat release-assets/SHA256SUMS.txt
 
-          SIGN_NOTE="未配置签名密钥（测试构建，\`--nosign\`）"
+          SIGN_NOTE="未使用飞牛开发者证书签名（\`--nosign\`）"
           if [ "$SIGNED" = "true" ]; then
             SIGN_NOTE="已使用飞牛开发者证书签名"
           fi
@@ -289,6 +289,7 @@ jobs:
 
           - **上游版本**：[NousResearch/hermes-agent v${UPSTREAM_VERSION}](https://github.com/NousResearch/hermes-agent/releases/tag/v${UPSTREAM_VERSION})（MIT License）
           - **签名状态**：${SIGN_NOTE}
+          - **更新日志**：[查看本版改进](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/v${VERSION}/CHANGELOG.md)
           - **端到端验证**：Full 离线包已在 CI 中完成异路径解压、路径重定位、密码鉴权写入与 \`hermes gateway run\` HTTP 200 登录页实测。
 
           ### 产物选型指南
