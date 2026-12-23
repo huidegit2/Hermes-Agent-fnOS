@@ -108,6 +108,7 @@ echo "    ✓ 守护进程 PID=$SUP_PID comm=$SUP_COMM RSS=$((SUP_RSS_KB / 1024)
 [ "$SUP_COMM" = "$EXPECTED_SUP" ] || { echo "✗ 守护进程应为 $EXPECTED_SUP (当前 comm=$SUP_COMM)!" >&2; exit 1; }
 if [ "${HERMES_BUILD_NATIVE:-1}" = 1 ] && [ "${HERMES_FNOS_NATIVE_CATALOG:-1}" = 1 ]; then
     grep -q '_fnos_catalog.abi3.so' "/proc/$CHILD_PID/maps" || { echo 'Gateway 未载入原生扩展' >&2; exit 1; }
+    grep -qF 'fnOS catalog: extension loaded' "$VAR_DIR/hermes-fnos.log" || { echo '缺少原生组件启动诊断' >&2; exit 1; }
 fi
 
 TRIM_APPDEST="$APP_DIR" TRIM_PKGVAR="$VAR_DIR" bash "$ROOT/cmd/main" status

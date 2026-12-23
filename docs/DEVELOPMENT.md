@@ -53,6 +53,32 @@ HERMES_APP_DIR="$FNOS_TEST_APP" python3 scripts/bench_catalog.py
 
 Release 工作流会在 x86_64 和 ARM64 Linux 运行器上分别解开对应的 Slim 包，检查前端入口、运行原生组件测试并记录上述基准。可在同架构 Linux 主机上执行 `bash scripts/test_slim_fpk.sh dist/com.hermes.agent-slim-arm64.fpk` 复测 ARM64 包。测试版通过开发分支手动触发，勾选 `dry_run` 后仅上传 Actions 构建产物，跳过 Release 和 FnDepot 更新。
 
+### 模型设置与内存复测（1.0.8-7）
+
+- `/api/model/info` 调用上游的上下文长度解析器，默认最多等 80 ms **用于探测**，不限制整页耗时。`HERMES_FNOS_MODEL_PROBE_BUDGET_S` 可设为 0.01–10 秒。超过预算先按上游约定返回 `auto_context_length=0`（未知），保留 `config_context_length`。页面不会主动推送更新；稍后重新打开即可读取结果。未解析响应的 HTTP 缓存最长 1 秒。
+- 同一模型、端点、提供商、Profile、配置文件时间戳和刷新代次共享一次探测；保留请求的上下文。全进程最多两个探测同时运行，满载时先返回未知，不排队。成功缓存 10 分钟，失败冷却 5 秒，合计最多 32 条。`refresh=1` 使旧代结果失效；`HERMES_FNOS_MODEL_CACHE_TTL=0` 禁用此缓存及后台探测，沿用上游限时调用。不会缓存跨会话的 `model.options` WebSocket 响应。
+- 原生目录的未命中缓存只保存完整遍历未找到的键，按提供商、模型名、后缀策略及别名范围隔离。每个目录快照最多 512 项，换快照或闲置驱逐后不再复用。静态文件内存缓存自最后一次命中或写入起 300 秒后，在下一次 60 秒清扫时清空。
+- 检查本次 Gateway 启动后的 `hermes-fnos.log`，筛选 `fnOS catalog:`。`extension loaded` 只表示动态库已加载，`lookup hook installed` 表示已接管上游查询，`native snapshot ready` 表示快照可用，`native lookup hit` 才表示至少一次模型查询通过原生索引成功取到记录。`disabled` 表示显式关闭，`no disk snapshot` 在首次安装时可能正常，`fallback:` 表示发生过回退。每种事件每进程只记一次，不代表每次请求的状态。
+
+### 模型列表复测（1.0.8-12）
+
+- 分别在已有模型和未配置模型的自定义端点打开列表，再手动刷新。仅普通打开、已有显式模型且需要实时探测时启用上游的快速模式。1.5 秒是单次探测预算，不是整个列表的耗时上限。
+- 检查 `fnOS connection: picker_ms=...` 日志。列表生成达到 500 毫秒时，`kind=open`、`kind=refresh`、`kind=usage` 分别标记普通打开、手动刷新和用量查询。对照 HTTP 的 `slow_read_ms` 观察生成列表以外的等待。
+- 切换档案、变更供应商配置后复测。供应商映射和不可用检查的复用仅限一次同步列表生成，异常退出时也要恢复之前的上下文。模型信息读取仅在匹配上游只读函数时改用 `_config_profile_scope`。
+
+### Webapp 连接复测（1.0.8-11）
+
+- 浏览器桥接完成后，只有 `data-hermes-desktop-host="browser"` 且远程显示原因恰好为服务器后端占位文本时才返回空值。验证升级已有前端和首次解包两条路径，重复刷新不应出现软件渲染误报。保留原生桌面和其他原因的通知。
+- 工具集和技能列表只对已识别的只读扫描回调使用 `_config_profile_scope`。上游更新后确认回调不写入配置；若闭包不匹配，保留原锁。复测时阻塞模拟工具集检查，确认 `/api/fs/default-cwd` 和模型配置可提前返回，并确认写操作仍走原锁。
+
+`GET /api/config` 的只读回调使用上游 `config_scoped_to_thread`，仍绑定档案目录和密钥作用域，但不排队等待工具集等操作持有的 `_SKILLS_PROFILE_LOCK`。仅替换已识别的读取回调，不修改写入或全局锁。上游升级后用隔离环境模拟 `get_toolsets` 内的慢订阅检查，同时读取包含默认值和仅保存值两种配置；两者均应在检查结束前返回，错误档案仍应被拒绝。日志中可对照 `/api/tools/toolsets`、`/api/skills`、`/api/model/options` 和 `/api/model/info` 的耗时；时间重叠本身并不能证明锁竞争。
+
+1. 用同一账号和浏览器分别测登录后第一次打开、连续刷新、闲置后重连。以页面导航开始为起点，在浏览器网络面板区分申请连接票据、WebSocket 打开、收到 `gateway.ready`、收到 `client.hello` 的响应这几个时点。不要把并行请求的耗时相加当作页面等待时间。
+2. 在 `hermes-fnos.log` 中筛选 `fnOS connection:`。`slow_read_ms` 和 `slow_ticket_ms` 是后端处理超过或等于 500 毫秒的请求。前者只记录固定路径，按路径每 30 秒最多一次。`accept_ms` 和 `first_frame_ms` 都从 WebSocket 进入中间件时起算，负值表示没观察到相应事件。首帧完成发送的时间不包括浏览器接收和渲染。
+3. 按 `ws` 标识匹配同一连接的开始与结束记录。`max_loop_lag_ms` 是每秒定时回调的最大延迟，`max_send_ms` 是后端最长一次发送的等待时间。刷新页面也可能产生 `send_error`，需要结合时间与浏览器端断开情况判断。
+
+每次申请连接票据都调用上游接口。启动阶段的 `POST /api/gateway-connections/last-used` 和 `POST /api/sessions/owner-backfill` 只涉及连接记录和会话归属，两者的内容均不在读取缓存内。`PATCH /api/ui-preferences` 在写入前后分别清除偏好数据及其在途请求。其余写入仍完整失效。升级上游后若这些接口修改了更多数据，需要重新检查失效范围。
+
 ## 本地构建（Linux / WSL）
 
 ```bash

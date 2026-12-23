@@ -8,6 +8,26 @@ import inspect
 import json
 import os
 from pathlib import Path
+import sys
+import threading
+
+
+_reported = set()
+_report_lock = threading.Lock()
+
+
+def report_once(event):
+    """Fixed event labels only. The watchdog captures stderr in hermes-fnos.log."""
+    if event in _reported:
+        return
+    with _report_lock:
+        if event in _reported:
+            return
+        _reported.add(event)
+    try:
+        print(f"fnOS catalog: {event}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass  # An unavailable log must not break a model lookup.
 
 
 def load_extension():
@@ -32,10 +52,11 @@ class _Models(dict):
     The upstream iterator tests candidate IDs against dict records before reading
     fields. Give it a key-only view so a failed alias lookup decodes no records.
     """
-    def __init__(self, catalog, provider):
+    def __init__(self, catalog, provider, misses):
         super().__init__(dict.fromkeys(catalog.ids(provider)))
         self.catalog = catalog
         self.provider = provider
+        self.misses = misses
 
     def __iter__(self):
         # Force dict(table) and {**table} through __getitem__, not dict's C copy.
@@ -86,10 +107,11 @@ class _Registry(dict):
         self.path = path
         self.stamp = _stamp(path.stat())
         catalog = native.Catalog(path)
+        misses = set()  # One bounded set per immutable snapshot, not per provider.
         for name, metadata in catalog.providers():
             provider = json.loads(metadata)
             if "models" in provider:
-                provider["models"] = _Models(catalog, name)
+                provider["models"] = _Models(catalog, name, misses)
             self[name] = provider
         if self.stamp != _stamp(path.stat()):
             raise ValueError("registry changed during load")
@@ -102,7 +124,10 @@ class _Registry(dict):
 
 def install_catalog(mod, native, lowmem):
     """Preserve upstream network, retry, alias, override and corruption handling."""
-    if getattr(mod, "_fnos_native", False) or not hasattr(native, "Catalog"):
+    if getattr(mod, "_fnos_native", False):
+        return False
+    if not hasattr(native, "Catalog"):
+        report_once("fallback: incompatible extension")
         return False
     try:
         disk, entries, commit = mod._load_disk_cache, mod._iter_model_entries, mod._commit_registry
@@ -112,6 +137,7 @@ def install_catalog(mod, native, lowmem):
         inspect.signature(mod.fetch_models_dev).bind(allow_network=False)
         lock = mod._models_dev_fetch_lock
     except (AttributeError, ValueError, TypeError):
+        report_once("fallback: incompatible upstream")
         return False
 
     @wraps(disk)
@@ -119,18 +145,37 @@ def install_catalog(mod, native, lowmem):
         try:
             registry = _Registry(native, mod._get_cache_path())
             if mod._validate_registry(registry):
+                report_once("native snapshot ready")
                 return registry
+        except FileNotFoundError:
+            report_once("no disk snapshot")
+            return disk()
         except (AttributeError, OSError, TypeError, ValueError, RuntimeError):
             pass
+        report_once("fallback: disk loader")
         return disk()
 
     @wraps(entries)
-    def iterate(models, *args, **kwargs):
+    def iterate(models, model, *, suffix_fallback=True, provider=""):
         if not isinstance(models, _Models):
-            yield from entries(models, *args, **kwargs)
+            yield from entries(models, model, suffix_fallback=suffix_fallback, provider=provider)
             return
-        for key, _ in entries(_ModelKeys(models), *args, **kwargs):
-            yield key, models[key]
+        # Pricing, context and capability lookups repeatedly scan the same list
+        # for an absent custom model. Cache only a fully exhausted search; never
+        # cache a partial iterator, decoded records, or per-profile overrides.
+        miss = (models.provider, model, suffix_fallback, provider)
+        if miss in models.misses:
+            return
+        matched = False
+        for key, _ in entries(_ModelKeys(models), model, suffix_fallback=suffix_fallback, provider=provider):
+            record = models[key]
+            matched = True
+            report_once("native lookup hit")
+            yield key, record
+        if not matched and len(model) <= 512 and len(provider or "") <= 256:
+            if len(models.misses) >= 512:
+                models.misses.clear()
+            models.misses.add(miss)
 
     @wraps(commit)
     def compact(data, *args, **kwargs):
@@ -144,8 +189,11 @@ def install_catalog(mod, native, lowmem):
                     registry = _Registry(native, path)
                     if registry.stamp == _stamp(before) and mod._models_dev_cache is data:
                         mod._models_dev_cache = registry
+                        report_once("native snapshot ready")
                 except (AttributeError, OSError, TypeError, ValueError, RuntimeError):
                     pass
+            if mod._models_dev_cache is data and not isinstance(data, _Registry):
+                report_once("fallback: keeping Python snapshot")
         return result
 
     # Install the existing single-flight disk loader at import, not on the first GC tick.
@@ -174,4 +222,5 @@ def install_catalog(mod, native, lowmem):
     mod._commit_registry = compact
     mod.fetch_models_dev = current
     mod._fnos_native = True
+    report_once("lookup hook installed")
     return True

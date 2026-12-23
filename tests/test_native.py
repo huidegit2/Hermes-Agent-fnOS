@@ -2,6 +2,7 @@
 import asyncio
 import gzip
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -106,6 +107,28 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(mod.fetch_models_dev(), data)
         path.write_text("{")
         self.assertEqual(mod.fetch_models_dev(), {"fallback": "{"})
+
+    def test_catalog_misses_scoped_to_snapshot_and_diagnostics(self):
+        path = self.root / "catalog.json"
+        path.write_text('{"a":{"models":{}},"b":{"models":{"private-id":{}}}}')
+        with patch.object(bridge, "_reported", set()), patch.object(sys, "stderr", io.StringIO()) as log:
+            mod = self.registry(path)
+            rows = mod.fetch_models_dev()
+            lookup = mod._iter_model_entries
+            with patch.object(bridge, "_ModelKeys", wraps=bridge._ModelKeys) as scans:
+                for _ in range(3):
+                    self.assertEqual(list(lookup(rows["a"]["models"], "private-id")), [])
+                self.assertEqual(scans.call_count, 1)
+                list(lookup(rows["a"]["models"], "private-id", suffix_fallback=False))
+                list(lookup(rows["a"]["models"], "private-id", provider="other"))
+                self.assertEqual(scans.call_count, 3)
+            self.assertNotIn("native lookup hit", log.getvalue())
+            self.assertEqual(list(lookup(rows["b"]["models"], "private-id")), [("private-id", {})])
+            mod._commit_registry({"a": {"models": {"private-id": {}}}}, where="save")
+            new = mod.fetch_models_dev()["a"]["models"]
+            self.assertEqual(list(lookup(new, "private-id")), [("private-id", {})])
+            self.assertEqual(log.getvalue().count("native lookup hit"), 1)
+            self.assertNotIn("private-id", log.getvalue())
 
     def test_native_static_http_semantics_and_passthrough(self):
         perf = module("native_perf", "app/server/portal_perf.py")

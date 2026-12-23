@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from contextvars import Context
+from contextvars import Context, copy_context
 import ctypes
 import gc
 import gzip
+from functools import wraps
 import hashlib
 import importlib.abc
 import importlib.util
@@ -98,6 +99,22 @@ _STATIC_MEM_SINGLE_MAX_BYTES = 3 * 1024 * 1024  # 3 MiB per static .gz asset
 
 _BROWSER_PROBE_TTL_S = 300.0
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+# Webapp issues these during boot. They touch the connection registry's last-used
+# field, legacy session ownership, or the UI preferences document respectively.
+# No session rows or registry responses are cached here. Keep all other writes,
+# including login, logout and profile/config changes, on full invalidation.
+_SCOPED_WRITES = frozenset({
+    ("POST", "/api/gateway-connections/last-used"),
+    ("POST", "/api/sessions/owner-backfill"),
+    ("PATCH", "/api/ui-preferences"),
+})
+
+_BOOT_TIMING_PATHS = frozenset({
+    "/api/ui-preferences", "/api/status", "/api/profiles", "/api/profiles/active",
+    "/api/config", "/api/profiles/sessions/sidebar", "/api/fs/default-cwd",
+    "/api/tools/toolsets", "/api/skills", "/api/model/options", "/api/model/info",
+})
 
 # Heavy catalog routes whose JSON parsing leaves temporary arena fragmentation on ARM64;
 # schedule a debounced background gc.collect() + malloc_trim(0) shortly after serving them.
@@ -372,6 +389,12 @@ class _HotAssetCache:
         self._total_bytes = 0
         # path_str -> (mtime_ns, size, data)
         self._entries: OrderedDict[str, tuple[int, int, bytes]] = OrderedDict()
+        self._last_used = 0.0
+
+    def prune_idle(self) -> None:
+        if self._entries and time.monotonic() - self._last_used >= 300:
+            self._entries.clear()
+            self._total_bytes = 0
 
     def get(self, gz_path: Path, mtime_ns: int, size: int) -> bytes | None:
         if self._max_bytes <= 0 or size > self._single_max_bytes:
@@ -385,6 +408,7 @@ class _HotAssetCache:
             self._entries.pop(key, None)
             return None
         self._entries.move_to_end(key)
+        self._last_used = time.monotonic()
         return entry[2]
 
     def put(self, gz_path: Path, mtime_ns: int, size: int, data: bytes) -> None:
@@ -399,6 +423,71 @@ class _HotAssetCache:
             self._total_bytes -= len(evicted[2])
         self._entries[key] = (mtime_ns, size, data)
         self._total_bytes += len(data)
+        self._last_used = time.monotonic()
+
+    def __bool__(self) -> bool:
+        return bool(self._entries)
+
+
+def _connection_log(metrics: str) -> None:
+    try:
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} fnOS connection: {metrics}",
+              file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass  # A closed log stream must not break the connection.
+
+
+async def _observe_gateway_socket(app, scope, receive, send) -> None:
+    """Measure ASGI boundaries without inspecting payloads, headers or URLs."""
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    label = f"ws={time.monotonic_ns():x}"
+    accepted = first = -1
+    max_lag = max_send = 0.0
+    end = "app_return"
+
+    def sample(expected):
+        nonlocal timer, max_lag
+        now = loop.time()
+        max_lag = max(max_lag, now - expected)
+        timer = loop.call_at(now + 1, sample, now + 1, context=Context())
+
+    async def read():
+        nonlocal end
+        event = await receive()
+        if event["type"] == "websocket.disconnect":
+            code = event.get("code")
+            end = f"disconnect_{code}" if type(code) is int else "disconnect"
+        return event
+
+    async def write(event):
+        nonlocal accepted, first, max_send, end
+        before = loop.time()
+        try:
+            await send(event)
+        except OSError:
+            end = "send_error"
+            raise
+        now = loop.time()
+        max_send = max(max_send, now - before)
+        if event["type"] == "websocket.accept":
+            accepted = round((now - start) * 1000)
+        elif event["type"] == "websocket.send" and first < 0:
+            first = round((now - start) * 1000)
+            _connection_log(f"{label} accept_ms={accepted} first_frame_ms={first}")
+        elif event["type"] == "websocket.close" and end == "app_return":
+            end = "app_close"
+
+    timer = loop.call_at(start + 1, sample, start + 1, context=Context())
+    try:
+        await app(scope, read, write)
+    finally:
+        timer.cancel()
+        now = loop.time()
+        max_lag = max(max_lag, now - timer.when())
+        _connection_log(f"{label} end={end} duration_ms={round((now-start)*1000)} "
+                        f"accept_ms={accepted} first_frame_ms={first} "
+                        f"max_send_ms={round(max_send*1000)} max_loop_lag_ms={round(max_lag*1000)}")
 
 
 class FnOSWebPerfMiddleware:
@@ -417,6 +506,7 @@ class FnOSWebPerfMiddleware:
         ] = OrderedDict()
         self._sweep_handle: asyncio.TimerHandle | None = None
         self._inflight: dict[tuple[str, bytes, str], asyncio.Event] = {}
+        self._slow_read_logged_at: dict[str, float] = {}
         self._asset_cache = _HotAssetCache(_STATIC_MEM_CACHE_MAX_BYTES, _STATIC_MEM_SINGLE_MAX_BYTES)
 
     def _read_cache_key(self, scope, req_headers: list[tuple[bytes, bytes]]) -> tuple[str, bytes, str]:
@@ -447,7 +537,7 @@ class FnOSWebPerfMiddleware:
             del self._read_cache[key]
 
     def _schedule_sweep(self) -> None:
-        if self._read_cache and self._sweep_handle is None:
+        if (self._read_cache or self._asset_cache) and self._sweep_handle is None:
             self._sweep_handle = asyncio.get_running_loop().call_later(
                 _READ_CACHE_SWEEP_S, self._sweep, context=Context()
             )
@@ -455,6 +545,7 @@ class FnOSWebPerfMiddleware:
     def _sweep(self) -> None:
         self._sweep_handle = None
         self._prune_expired()
+        self._asset_cache.prune_idle()
         self._schedule_sweep()
 
     def _store_read(self, key, ttl_s, stamp, headers, payload, is_gz) -> None:
@@ -574,7 +665,8 @@ class FnOSWebPerfMiddleware:
                 stored_payload = _gzip_bytes(raw_body) if should_store_gz else raw_body
                 if self._inflight.get(key) is done:
                     if path == "/api/model/info" and not _model_info_resolved(raw_body):
-                        ttl_s = min(ttl_s, 5.0)
+                        # Briefly coalesce parallel reads, then expose late probe results.
+                        ttl_s = min(ttl_s, 1.0)
                     self._store_read(key, ttl_s, cfg_stamp, captured_headers, stored_payload, should_store_gz)
                 await self._send_cached_response(
                     send, captured_headers, stored_payload, should_store_gz, method=method, wants_gzip=wants_gzip
@@ -648,6 +740,7 @@ class FnOSWebPerfMiddleware:
             else:
                 data = await asyncio.to_thread(source.read_bytes)
             self._asset_cache.put(key, mtime, size, data)
+            self._schedule_sweep()
             await send({"type": "http.response.body", "body": data, "more_body": False})
             return
 
@@ -667,17 +760,31 @@ class FnOSWebPerfMiddleware:
                 await asyncio.to_thread(fh.close)
 
     async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") == "websocket" and scope.get("path") == "/api/ws":
+            await _observe_gateway_socket(self.app, scope, receive, send)
+            return
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
 
         method = scope.get("method", "GET").upper()
         path = scope.get("path", "")
+        # Each reconnect mints a fresh one-use ticket. It changes neither the
+        # login nor the cached projections; don't discard other in-flight reads.
+        if method == "POST" and path == "/api/webapp/socket-ticket":
+            started = time.monotonic()
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                elapsed = time.monotonic() - started
+                if elapsed >= 0.5:
+                    _connection_log(f"slow_ticket_ms={round(elapsed * 1000)}")
+            return
         mutation = method in _MUTATING_METHODS and path.startswith(("/api/", "/auth/"))
         refresh = method in ("GET", "HEAD") and _is_refresh_query(scope.get("query_string") or b"")
         if mutation or refresh:
             global _MODEL_PROBE_GENERATION
-            target = path if refresh else None
+            target = path if refresh or (method, path) in _SCOPED_WRITES else None
             # Ordinary writes invalidate HTTP projections. Probe keys also track
             # profile file changes, so unrelated POSTs need not trigger network I/O.
             if refresh and path in _MODEL_REFRESH_PATHS:
@@ -690,6 +797,19 @@ class FnOSWebPerfMiddleware:
                 if refresh and path == "/api/model/options":
                     _MODEL_PROBE_GENERATION += 1
                 self._invalidate_read_cache(target)
+            return
+        if method == "GET" and path in _BOOT_TIMING_PATHS:
+            started = time.monotonic()
+            try:
+                await self._serve_http(scope, receive, send, method, path)
+            finally:
+                now = time.monotonic()
+                elapsed = now - started
+                # Fixed paths only, no query strings. Bound log volume on a busy NAS.
+                last = self._slow_read_logged_at.get(path)
+                if elapsed >= 0.5 and (last is None or now - last >= 30):
+                    self._slow_read_logged_at[path] = now
+                    _connection_log(f"slow_read_ms={round(elapsed * 1000)} path={path}")
             return
         await self._serve_http(scope, receive, send, method, path)
 
@@ -875,47 +995,217 @@ def _patch_status_helpers() -> None:
             mod.real_profile_blocker = _cached_real_profile_blocker
 
 
+def _patch_model_info_read(module) -> None:
+    """Avoid queuing model/info behind unrelated catalog and settings operations."""
+    original = getattr(module, "_load_config_scoped", None)
+    scope = getattr(module, "_config_profile_scope", None)
+    code = getattr(original, "__code__", None)
+    if (not callable(scope) or not callable(getattr(module, "load_config", None))
+            or getattr(code, "co_names", ()) != ("_profile_scope", "load_config")
+            or code.co_argcount != 1 or code.co_kwonlyargcount):
+        return
+
+    @wraps(original)
+    def read(profile):
+        with scope(profile):
+            return module.load_config()
+
+    module._load_config_scoped = read
+
+
+# REST and WebSocket pickers call the same synchronous inventory builder.
+# Thread-local state cannot propagate to background pricing refreshes.
+_picker = threading.local()
+
+
+def _patch_picker_inventory(module) -> None:
+    build = getattr(module, "build_model_options_payload", None)
+    if not callable(build) or getattr(build, "_fnos_picker", False):
+        return
+
+    @wraps(build)
+    def wrapped(*args, **kwargs):
+        previous = getattr(_picker, "current", None)
+        normal = not (kwargs.get("refresh") or kwargs.get("picker_usage"))
+        _picker.current = ({}, {}) if normal else None
+        start = time.monotonic()
+        try:
+            return build(*args, **kwargs)
+        finally:
+            _picker.current = previous
+            elapsed = time.monotonic() - start
+            if elapsed >= 0.5:
+                kind = "usage" if kwargs.get("picker_usage") else "open" if normal else "refresh"
+                _connection_log(f"picker_ms={round(elapsed * 1000)} kind={kind}")
+
+    wrapped._fnos_picker = True
+    module.build_model_options_payload = wrapped
+
+
+def _patch_picker_metadata(module) -> None:
+    """Reuse provider-to-catalog aliases for one immutable picker config snapshot."""
+    resolve = getattr(module, "_models_dev_id", None)
+    if not callable(resolve) or getattr(resolve, "_fnos_picker", False):
+        return
+
+    @wraps(resolve)
+    def lookup(provider, *, config=None):
+        current = getattr(_picker, "current", None)
+        if current is None or config is None or not isinstance(provider, str):
+            return resolve(provider, config=config)
+        registry_key = getattr(sys.modules.get("providers"), "bound_registry_key", None)
+        if not callable(registry_key):
+            return resolve(provider, config=config)
+        # Registration and plugin rescans change the generation. A different
+        # profile must never inherit the catalog alias of the launch home.
+        key = registry_key(), provider
+        memo = current[0]
+        hit = memo.get(key)
+        if hit is not None and hit[0] is config:
+            return hit[1]
+        result = resolve(provider, config=config)
+        memo[key] = config, result
+        return result
+
+    lookup._fnos_picker = True
+    module._models_dev_id = lookup
+
+
+def _patch_picker_providers(module) -> None:
+    # The overlay and canonical passes both examine absent providers. Reuse
+    # negative display checks only; never cache an authorization or a pool.
+    check = getattr(module, "_credential_pool_is_usable", None)
+    if not callable(check) or getattr(check, "_fnos_picker", False):
+        return
+
+    @wraps(check)
+    def usable(provider, **kwargs):
+        current = getattr(_picker, "current", None)
+        if (current is None or kwargs != {"for_picker": True} or not isinstance(provider, str)):
+            return check(provider, **kwargs)
+        scope = getattr(sys.modules.get("agent.secret_scope"), "current_secret_scope", None)
+        stamp = _config_mtime_token()
+        if not callable(scope) or not stamp or not stamp[0]:
+            return check(provider, **kwargs)
+        owner = scope()
+        missing = current[1]
+        key = stamp, provider
+        if key in missing and missing[key] is owner:
+            return False
+        result = check(provider, **kwargs)
+        if result is False:
+            missing[key] = owner
+        return result
+
+    usable._fnos_picker = True
+    module._credential_pool_is_usable = usable
+
+    discover = getattr(module, "_discover_endpoint_models", None)
+    if not callable(discover):
+        return
+
+    @wraps(discover)
+    def discover_for_picker(*args, **kwargs):
+        # Use upstream's 1.5s discovery timeout only when saved models are
+        # available as a fallback. Refresh and empty catalogs keep the full 5s.
+        if (getattr(_picker, "current", None) is not None and len(args) == 4
+                and args[3] is True and kwargs.get("probe_live") is True
+                and kwargs.get("fast_custom_probe") is False):
+            kwargs["fast_custom_probe"] = True
+        return discover(*args, **kwargs)
+
+    module._discover_endpoint_models = discover_for_picker
+
+
 def _patch_model_info_probe() -> None:
-    """Tighten /api/model/info live probe budget (5s -> 2s) and memoize results per endpoint
-    for 10 minutes (invalidated on config.yaml/.env/auth.json mtime change)."""
+    """Let quick lookups finish inline; retain slow results for the next model-info read."""
     try:
         models_mod = importlib.import_module("hermes_cli.web_routers.models")
     except Exception:
         return
 
-    budget_raw = os.environ.get("HERMES_FNOS_MODEL_PROBE_BUDGET_S", "2.0").strip()
-    try:
-        budget = float(budget_raw)
-        if 0.5 <= budget <= 10.0 and hasattr(models_mod, "_MODEL_INFO_PROBE_BUDGET_S"):
-            models_mod._MODEL_INFO_PROBE_BUDGET_S = budget
-    except ValueError:
-        pass
-
     orig_probe = getattr(models_mod, "_bounded_context_length_probe", None)
-    if _MODEL_API_CACHE_TTL_S <= 0 or not callable(orig_probe) or getattr(orig_probe, "_fnos_cached", False):
+    if not callable(orig_probe) or getattr(orig_probe, "_fnos_cached", False):
+        return
+    # Keep the old bounded path for unresolvable profiles and upstream versions
+    # without a separate resolver. Never wrap a timed-out Future in another pool.
+    resolver = getattr(models_mod, "_context_length_with_endpoint_key", None)
+    if callable(resolver):
+        import inspect
+        try:
+            inspect.signature(resolver).bind("model", {}, "url", "provider", None)
+        except (TypeError, ValueError):
+            resolver = None  # Upstream changed its private helper; keep the bounded API.
+    try:
+        budget = float(os.environ.get("HERMES_FNOS_MODEL_PROBE_BUDGET_S", ""))
+    except ValueError:
+        budget = 0.0
+    if not 0.01 <= budget <= 10.0:
+        budget = 0.08 if callable(resolver) and _MODEL_API_CACHE_TTL_S > 0 else 2.0
+    if hasattr(models_mod, "_MODEL_INFO_PROBE_BUDGET_S"):
+        models_mod._MODEL_INFO_PROBE_BUDGET_S = budget
+    if _MODEL_API_CACHE_TTL_S <= 0:
         return
 
-    probe_cache: dict[tuple[int, str, str, str, _ConfigStamp], tuple[float, int]] = {}
-    probe_lock = threading.Lock()
+    from concurrent.futures import Future, TimeoutError as ProbeTimeout
+    cache = OrderedDict()
+    pending = {}
+    lock = threading.Lock()
+
+    def run(key, future, args):
+        value = 0
+        try:
+            result = (resolver if callable(resolver) else orig_probe)(*args)
+            if isinstance(result, int) and result > 0:
+                value = result
+        except Exception:
+            # Same unknown value as the route. Do not log endpoint URLs or credentials.
+            pass
+        finally:
+            with lock:
+                pending.pop(key, None)
+                if key[0] == _MODEL_PROBE_GENERATION:
+                    ttl = _MODEL_PROBE_CACHE_TTL_S if value else 5.0
+                    cache[key] = (time.monotonic() + ttl, value)
+                    if len(cache) > 32:
+                        cache.popitem(last=False)
+            future.set_result(value)
 
     def _cached_probe(model: str, model_cfg, base_url: str, provider: str, profile=None) -> int:
         stamp = _config_mtime_token(profile)
         if stamp is None:
             return orig_probe(model, model_cfg, base_url, provider, profile)
-        key = (_MODEL_PROBE_GENERATION, str(model or ""), str(base_url or ""), str(provider or ""), stamp)
-        now = time.monotonic()
-        with probe_lock:
-            hit = probe_cache.get(key)
-            if hit is not None and hit[0] > now:
+        # A refresh gets a new generation. A changed profile/config gets a new
+        # stamp, even while an old worker is still resolving its endpoint.
+        key = (_MODEL_PROBE_GENERATION, str(model or ""), str(base_url or ""),
+               str(provider or ""), profile, stamp)
+        with lock:
+            hit = cache.get(key)
+            if hit is not None and hit[0] > time.monotonic():
+                cache.move_to_end(key)
                 return hit[1]
-        val = orig_probe(model, model_cfg, base_url, provider, profile)
-        if not val or val <= 0:
-            return val
-        with probe_lock:
-            if len(probe_cache) >= 32:
-                probe_cache.clear()
-            probe_cache[key] = (time.monotonic() + _MODEL_PROBE_CACHE_TTL_S, val)
-        return val
+            future = pending.get(key)
+            leader = future is None
+            if leader:
+                if len(pending) >= 2:
+                    return 0  # No queue of stale profile contexts on a small NAS.
+                future = pending[key] = Future()
+        if leader:
+            args = (model, model_cfg, base_url, provider, profile)
+            if not callable(resolver):
+                run(key, future, args)
+            else:
+                try:
+                    threading.Thread(target=copy_context().run, args=(run, key, future, args),
+                                     name="fnos-model-probe", daemon=True).start()
+                except RuntimeError:
+                    with lock:
+                        pending.pop(key, None)
+                    future.set_result(0)
+        try:
+            return future.result(timeout=budget)
+        except ProbeTimeout:
+            return 0
 
     _cached_probe._fnos_cached = True
     models_mod._bounded_context_length_probe = _cached_probe
@@ -1057,6 +1347,70 @@ class _LazyHookLoader(importlib.abc.Loader):
             pass
 
 
+def _patch_config_read_scope(module) -> None:
+    """Keep GET /api/config out of long tool-discovery critical sections."""
+    locked = getattr(module, "scoped_to_thread", None)
+    readonly = getattr(module, "config_scoped_to_thread", None)
+    if not callable(locked) or not callable(readonly) or getattr(locked, "_fnos_patched", False):
+        return
+    # FastAPI already holds the endpoint. This module also uses the helper for
+    # writes: select only the exact GET callback. Unknown versions keep the lock.
+    handler = getattr(getattr(module, "get_config", None), "__code__", None)
+    reads = [code for code in getattr(handler, "co_consts", ())
+             if getattr(code, "co_name", None) == "<lambda>"
+             and code.co_names == ("_normalize_config_for_web", "load_config", "read_raw_config")
+             and code.co_freevars == ("include_defaults",)]
+    if len(reads) != 1:
+        return
+    read_code = reads[0]
+
+    async def scoped(profile, fn):
+        # Both helpers bind home and secrets in the worker. Only the original
+        # additionally holds _SKILLS_PROFILE_LOCK while executing the callback.
+        helper = readonly if getattr(fn, "__code__", None) is read_code else locked
+        return await helper(profile, fn)
+
+    scoped._fnos_patched = True
+    module.scoped_to_thread = scoped
+
+
+def _patch_discovery_scope(module) -> None:
+    """Keep read-only catalog scans from blocking model and cwd reads behind the write lock."""
+    locked = getattr(module, "_profile_scope", None)
+    if not callable(locked) or getattr(locked, "_fnos_patched", False):
+        return
+    from hermes_cli.web_server_profiles import _config_profile_scope
+
+    # Only these two workers are pure projections. The same modules also edit
+    # settings: never change the shared scope or select by request URL alone.
+    if module.__name__ == "hermes_cli.web_routers.tools":
+        endpoint, worker = "get_toolsets", "_read"
+        names = ("_profile_scope", "load_config")
+        captures = ("_get_effective_configurable_toolsets", "_get_platform_tools",
+                    "_toolset_configuration_platform", "_toolset_has_keys",
+                    "get_nous_subscription_features", "profile")
+    else:
+        endpoint, worker = "get_skills", "_run"
+        names = ("_profile_scope", "load_config", "_locked_index", "get")
+        captures = ("_external_skill_names", "_read_bundled_names", "_read_hub_installed_names",
+                    "activity_count", "find_all_skills", "get_disabled_skills", "load_usage", "profile")
+    handler = getattr(getattr(module, endpoint, None), "__code__", None)
+    matches = [code for code in getattr(handler, "co_consts", ())
+               if getattr(code, "co_name", None) == worker and code.co_names == names
+               and code.co_freevars == captures]
+    if len(matches) != 1 or not callable(_config_profile_scope):
+        return
+    read_code = matches[0]
+
+    def scoped(*args, **kwargs):
+        if sys._getframe(1).f_code is read_code:
+            return _config_profile_scope(*args, **kwargs)
+        return locked(*args, **kwargs)
+
+    scoped._fnos_patched = True
+    module._profile_scope = scoped
+
+
 def _on_web_server_loaded(module) -> None:
     _patch_uvicorn_builder(module, "_build_uvicorn_server")
     app = getattr(module, "app", None)
@@ -1070,6 +1424,13 @@ def _on_lifecycle_loaded(module) -> None:
 
 class _LazyPerfFinder(importlib.abc.MetaPathFinder):
     TARGETS = {
+        "hermes_cli.web_routers.models": _patch_model_info_read,
+        "hermes_cli.inventory": _patch_picker_inventory,
+        "hermes_cli.model_switch_providers": _patch_picker_providers,
+        "agent.models_dev": _patch_picker_metadata,
+        "hermes_cli.web_routers.config_env": _patch_config_read_scope,
+        "hermes_cli.web_routers.tools": _patch_discovery_scope,
+        "hermes_cli.web_routers.skills": _patch_discovery_scope,
         "hermes_cli.web_server": _on_web_server_loaded,
         "hermes_cli.web_server_lifecycle": _on_lifecycle_loaded,
     }
@@ -1113,17 +1474,26 @@ def install_gateway_perf() -> None:
         finder._remaining.clear()
     catalog = os.environ.get("HERMES_FNOS_NATIVE_CATALOG", "1") == "1"
     static = web and os.environ.get("HERMES_FNOS_NATIVE_WEB", "0") == "1"
-    if catalog or static:
-        try:
-            import _hermes_fnos_native as bridge
-            native = bridge.load_extension()
-            if static:
-                _native_asset = getattr(native, "Asset", None)
-            if catalog and native is not None:
-                import _hermes_fnos_lowmem as lowmem
-                finder._remaining["agent.models_dev"] = lambda mod: bridge.install_catalog(mod, native, lowmem)
-        except ImportError:
-            pass
+    try:
+        import _hermes_fnos_native as bridge
+        native = bridge.load_extension() if catalog or static else None
+        if not catalog:
+            bridge.report_once("disabled")
+        elif native is None:
+            bridge.report_once("fallback: extension unavailable")
+        else:
+            bridge.report_once("extension loaded")
+            import _hermes_fnos_lowmem as lowmem
+            def install_catalog(mod):
+                bridge.install_catalog(mod, native, lowmem)
+                if web:
+                    _patch_picker_metadata(mod)
+
+            finder._remaining["agent.models_dev"] = install_catalog
+        if static:
+            _native_asset = getattr(native, "Asset", None)
+    except ImportError:
+        pass
     for name in list(finder._remaining):
         mod = sys.modules.get(name)
         if mod is not None:

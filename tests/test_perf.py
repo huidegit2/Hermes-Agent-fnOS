@@ -4,13 +4,18 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
+from contextvars import ContextVar
 import gzip
 import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -90,6 +95,46 @@ class TestPortalPerf(unittest.TestCase):
             # Second run must be a no-op because .gz is already up-to-date.
             self.assertEqual(sup.precompress_webapp_dist(dist, lambda _m: None), 0)
 
+    @unittest.skipUnless(shutil.which("node"), "requires Node for the browser bridge test")
+    def test_browser_display_guard_filters_only_the_webapp_stub(self):
+        sup = load_module("fnos_display_test", SUPERVISOR_PATH)
+        with tempfile.TemporaryDirectory() as td:
+            dist = Path(td)
+            page = dist / "index.html"
+            page.write_text('<html><head><script id="hermes-fnos-i18n-guard"></script></head></html>')
+            self.assertTrue(sup.patch_webapp_notranslate(dist))
+            self.assertFalse(sup.patch_webapp_notranslate(dist))
+            html = page.read_text()
+            self.assertEqual(html.count(sup._BROWSER_DISPLAY_MARKER), 1)
+            script = html.split(sup._BROWSER_DISPLAY_MARKER + '>', 1)[1].split('</script>', 1)[0]
+        subprocess.run(['node', '-e', '''
+const assert = require('assert').strict;
+const root = { dataset: {} };
+const document = {documentElement: root}, window = {};
+let changed, stopped = false;
+class MutationObserver {
+  constructor(fn) { changed = fn; }
+  observe(target, options) {
+    assert.equal(target, root);
+    assert.deepEqual(options.attributeFilter, ['data-hermes-desktop-host']);
+  }
+  disconnect() { stopped = true; }
+}
+''' + script + '''
+(async () => {
+  const original = async function() { return this.reason; };
+  const bridge = window.hermesDesktop = {getRemoteDisplayReason: original,
+    reason: 'Browser-hosted Desktop uses this server as its backend'};
+  root.dataset.hermesDesktopHost = 'electron'; changed();
+  assert.equal(bridge.getRemoteDisplayReason, original);
+  root.dataset.hermesDesktopHost = 'browser'; changed();
+  assert.ok(stopped);
+  assert.equal(await bridge.getRemoteDisplayReason(), null);
+  bridge.reason = 'Remote Desktop Protocol';
+  assert.equal(await bridge.getRemoteDisplayReason(), bridge.reason);
+})().catch(err => { console.error(err); process.exitCode = 1; });
+'''], check=True, timeout=10)
+
     def test_patch_webapp_modulepreload_injection_and_refresh(self) -> None:
         sup = load_module("hermes_fnos_sup_preload_test", SUPERVISOR_PATH)
         with tempfile.TemporaryDirectory() as td:
@@ -107,7 +152,7 @@ class TestPortalPerf(unittest.TestCase):
                 (assets / fname).write_text("export {};\n", encoding="utf-8")
             index_html = dist / "index.html"
             index_html.write_text(
-                '<!doctype html><html><head><script type="module" src="./assets/entry-111.js"></script></head><body></body></html>',
+                '<!doctype html><html><head><script type="module" src="./assets/entry-111.js"></script>\n  </head><body></body></html>',
                 encoding="utf-8",
             )
 
@@ -608,6 +653,105 @@ class TestPortalPerf(unittest.TestCase):
                     sys.modules[k] = v
 
 
+class TestModelPicker(unittest.TestCase):
+    def setUp(self):
+        self.perf = load_module("fnos_picker", PERF_PATH)
+        self.hooks = self.perf._LazyPerfFinder.TARGETS
+
+    def test_model_info_read_preserves_profile_and_unknown_implementation(self):
+        mod = types.ModuleType("hermes_cli.web_routers.models")
+        mod._profile_scope = lambda profile: self.fail("unexpected write lock")
+        calls = []
+        mod._config_profile_scope = lambda profile: nullcontext(calls.append(profile))
+        mod.load_config = lambda: {"model": "saved"}
+        exec('''
+def _load_config_scoped(profile):
+    with _profile_scope(profile):
+        return load_config()
+''', vars(mod))
+        self.hooks[mod.__name__](mod)
+        self.assertEqual(mod._load_config_scoped("work"), {"model": "saved"})
+        self.assertEqual(calls, ["work"])
+        other = mod._load_config_scoped = lambda profile: profile
+        self.hooks[mod.__name__](mod)
+        self.assertIs(mod._load_config_scoped, other)
+
+    def test_aliases_follow_config_and_registry_for_one_build_only(self):
+        answers = iter(range(10))
+        metadata = types.SimpleNamespace(_models_dev_id=lambda *a, **kw: next(answers))
+        self.hooks["agent.models_dev"](metadata)
+        registry = types.SimpleNamespace(bound_registry_key=lambda: ("home", generation))
+        cfg = {}
+
+        def build(**kwargs):
+            nonlocal generation
+            lookup = metadata._models_dev_id
+            first = lookup("p", config=cfg), lookup("p", config=cfg)
+            generation += 1
+            return *first, lookup("p", config=cfg), lookup("p", config={})
+
+        generation = 0
+        inventory = types.SimpleNamespace(build_model_options_payload=build)
+        self.hooks["hermes_cli.inventory"](inventory)
+        with patch.dict(sys.modules, {"providers": registry}):
+            self.assertEqual(inventory.build_model_options_payload(), (0, 0, 1, 2))
+            self.assertEqual(inventory.build_model_options_payload(), (3, 3, 4, 5))
+            self.assertEqual(inventory.build_model_options_payload(refresh=True), (6, 7, 8, 9))
+
+    def test_only_negative_picker_checks_are_shared_in_same_scope(self):
+        checks = []
+        def check(provider, **kwargs):
+            checks.append(provider)
+            return provider == "present"
+
+        providers = types.SimpleNamespace(_credential_pool_is_usable=check)
+        self.hooks["hermes_cli.model_switch_providers"](providers)
+        usable = providers._credential_pool_is_usable
+        secrets = types.SimpleNamespace(current_secret_scope=lambda: owner)
+        owner = object()
+        stamp = ("home", 0, 0, 0)
+        self.perf._config_mtime_token = lambda: stamp
+
+        def build():
+            nonlocal owner, stamp
+            for _ in range(2):
+                self.assertFalse(usable("missing", for_picker=True))
+                self.assertTrue(usable("present", for_picker=True))
+            self.assertEqual(checks, ["missing", "present", "present"])
+            owner = object()
+            usable("missing", for_picker=True)
+            stamp = ("home", 0, 0, 1)
+            usable("missing", for_picker=True)
+            usable("missing", for_picker=False)
+            raise LookupError("inventory unavailable")
+
+        inventory = types.SimpleNamespace(build_model_options_payload=build)
+        self.hooks["hermes_cli.inventory"](inventory)
+        with patch.dict(sys.modules, {"agent.secret_scope": secrets}):
+            with self.assertRaises(LookupError):
+                inventory.build_model_options_payload()
+            usable("missing", for_picker=True)
+            self.assertEqual(checks.count("missing"), 5)
+
+    def test_fast_discovery_requires_saved_models_and_normal_open(self):
+        providers = types.SimpleNamespace(
+            _credential_pool_is_usable=lambda *a, **kw: False,
+            _discover_endpoint_models=lambda *a, **kw: kw["fast_custom_probe"])
+        self.hooks["hermes_cli.model_switch_providers"](providers)
+
+        def build(**kwargs):
+            return [providers._discover_endpoint_models(None, "url", "custom", saved,
+                    probe_live=live, fast_custom_probe=False)
+                    for saved, live in [(True, True), (False, True), (True, False)]]
+
+        inventory = types.SimpleNamespace(build_model_options_payload=build)
+        self.hooks["hermes_cli.inventory"](inventory)
+        self.assertEqual(inventory.build_model_options_payload(), [True, False, False])
+        self.assertFalse(any(inventory.build_model_options_payload(refresh=True)))
+        self.assertFalse(any(inventory.build_model_options_payload(picker_usage=True)))
+        self.assertFalse(any(build()))
+
+
 class TestCacheRegressions(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.perf = load_module("fnos_perf_regressions", PERF_PATH)
@@ -628,6 +772,87 @@ class TestCacheRegressions(unittest.IsolatedAsyncioTestCase):
 
     async def get(self, path):
         return (await call_asgi(self.mw, "GET", path))[2]
+
+    async def test_config_read_uses_profile_context_without_waiting_for_tool_scan(self):
+        active = ContextVar("active")
+        lock = asyncio.Lock()
+
+        async def readonly(profile, fn):
+            if profile == "missing":
+                raise LookupError(profile)
+            token = active.set(profile)
+            try:
+                return await asyncio.to_thread(fn)
+            finally:
+                active.reset(token)
+
+        async def locked(profile, fn):
+            async with lock:
+                return await readonly(profile, fn)
+
+        mod = types.ModuleType("config_env")
+        mod.scoped_to_thread = locked
+        mod.config_scoped_to_thread = readonly
+        mod.load_config = lambda: (active.get(), "merged")
+        mod.read_raw_config = lambda: (active.get(), "saved")
+        mod._normalize_config_for_web = lambda cfg: cfg
+        exec('''
+async def get_config(profile, include_defaults):
+    return await scoped_to_thread(profile, lambda: _normalize_config_for_web(
+        load_config() if include_defaults else read_raw_config()))
+''', vars(mod))
+        patch_scope = self.perf._LazyPerfFinder.TARGETS["hermes_cli.web_routers.config_env"]
+        patch_scope(mod)
+        patched = mod.scoped_to_thread
+        patch_scope(mod)
+        self.assertIs(mod.scoped_to_thread, patched)
+        async with lock:
+            write = asyncio.create_task(mod.scoped_to_thread("c", active.get))
+            values = await asyncio.wait_for(asyncio.gather(
+                mod.get_config("a", True), mod.get_config("b", False)), 2)
+            self.assertEqual(values, [("a", "merged"), ("b", "saved")])
+            self.assertFalse(write.done())
+            with self.assertRaises(LookupError):
+                await mod.get_config("missing", True)
+        self.assertEqual(await write, "c")
+        self.assertIsNone(active.get(None))
+
+    async def test_only_discovery_callback_uses_read_scope(self):
+        profiles = types.ModuleType("hermes_cli.web_server_profiles")
+        profiles._config_profile_scope = lambda p: ("read", p)
+        tools = types.ModuleType("hermes_cli.web_routers.tools")
+        tools._profile_scope = lambda p: ("locked", p)
+        tools.load_config = lambda: {}
+        exec('''
+def get_toolsets(profile):
+    _get_effective_configurable_toolsets = _get_platform_tools = None
+    _toolset_configuration_platform = _toolset_has_keys = get_nous_subscription_features = None
+    def _read():
+        return (_profile_scope(profile), load_config(), _get_effective_configurable_toolsets,
+                _get_platform_tools, _toolset_configuration_platform, _toolset_has_keys,
+                get_nous_subscription_features)[0]
+    return _read()
+
+def other_operation(profile):
+    return _profile_scope(profile)
+''', vars(tools))
+        with patch.dict(sys.modules, {profiles.__name__: profiles}):
+            hook = self.perf._LazyPerfFinder.TARGETS[tools.__name__]
+            hook(tools)
+            hook(tools)
+            self.assertEqual(tools.get_toolsets('a'), ('read', 'a'))
+            self.assertEqual(tools.other_operation('b'), ('locked', 'b'))
+            tools.get_toolsets = tools.other_operation
+            self.assertEqual(tools.get_toolsets('c'), ('locked', 'c'))
+
+    async def test_unknown_config_handler_keeps_original_lock(self):
+        async def locked(profile, fn):
+            return fn()
+
+        mod = types.SimpleNamespace(scoped_to_thread=locked, config_scoped_to_thread=locked,
+                                    get_config=lambda: None)
+        self.perf._patch_config_read_scope(mod)
+        self.assertIs(mod.scoped_to_thread, locked)
 
     async def test_refresh_detaches_old_producer_and_waiters(self):
         path = "/api/model/options"
@@ -654,6 +879,128 @@ class TestCacheRegressions(unittest.IsolatedAsyncioTestCase):
             release.set()
         self.assertEqual(await old, b"old")
         self.assertEqual(await self.get(path), b"new")
+
+    async def test_ws_timings_preserve_frames_and_omit_private_data(self):
+        logs, sent = [], []
+        self.perf._connection_log = logs.append
+        scope = {"type": "websocket", "path": "/api/ws", "query_string": b"private-query"}
+        frame = {"type": "websocket.send", "text": "private-content"}
+        disconnect = {"type": "websocket.disconnect", "code": 1001, "reason": "private-reason"}
+
+        async def backend(actual, receive, send):
+            self.assertIs(actual, scope)
+            await send({"type": "websocket.accept"})
+            await send(frame)
+            self.assertIs(await receive(), disconnect)
+
+        async def receive():
+            return disconnect
+
+        async def send(event):
+            sent.append(event)
+
+        self.mw.app = backend
+        await self.mw(scope, receive, send)
+        self.assertIs(sent[1], frame)
+        self.assertIn("first_frame_ms=", logs[0])
+        self.assertIn("end=disconnect_1001", logs[-1])
+        self.assertIn("max_loop_lag_ms=", logs[-1])
+        self.assertNotIn("private", str(logs))
+
+        async def broken(event):
+            raise BrokenPipeError("private-error")
+
+        with self.assertRaises(BrokenPipeError):
+            await self.mw(scope, receive, broken)
+        self.assertIn("end=send_error", logs[-1])
+        self.assertNotIn("private", str(logs))
+
+    async def test_reconnect_preserves_reads_but_never_reuses_tickets(self):
+        path = "/api/webapp/socket-ticket?socket=gateway"
+        reads = ("/api/status", "/api/model/options")
+        for route in reads:
+            self.assertEqual(await self.get(route), b"old")
+        for value in (b"first", b"second"):
+            self.value = value
+            self.assertEqual((await call_asgi(self.mw, "POST", path))[2], value)
+            for route in reads:
+                self.assertEqual(await self.get(route), b"old")
+        self.assertEqual(self.calls, 4)
+        await call_asgi(self.mw, "POST", "/auth/logout")
+        for route in reads:
+            self.assertEqual(await self.get(route), b"second")
+
+    async def test_boot_metadata_keeps_concurrent_status_reads_joined(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        reads, writes = [], []
+
+        async def backend(scope, receive, send):
+            if scope["method"] == "GET":
+                reads.append(scope["path"])
+                started.set()
+                await release.wait()
+            else:
+                writes.append(scope["path"])
+            await self.reply(send, b"ok")
+
+        self.mw.app = backend
+        path = "/api/status"
+        tasks = [asyncio.create_task(self.get(path))]
+        await asyncio.wait_for(started.wait(), 2)
+        operations = [("POST", "/api/webapp/socket-ticket"),
+                      ("POST", "/api/sessions/owner-backfill"),
+                      ("POST", "/api/gateway-connections/last-used"),
+                      ("PATCH", "/api/ui-preferences")]
+        try:
+            for method, route in operations:
+                await call_asgi(self.mw, method, route)
+                tasks.append(asyncio.create_task(self.get(path)))
+                await asyncio.sleep(0)
+        finally:
+            release.set()
+        self.assertEqual(await asyncio.wait_for(asyncio.gather(*tasks), 2), [b"ok"] * len(tasks))
+        self.assertEqual(await self.get(path), b"ok")
+        self.assertEqual(reads, [path])
+        self.assertEqual(writes, [route for _, route in operations])
+
+    async def test_ui_write_invalidates_only_preferences_and_unknown_writes_clear_all(self):
+        ui, config = "/api/ui-preferences", "/api/config"
+        for path in (ui, config):
+            self.assertEqual(await self.get(path), b"old")
+        self.value = b"new"
+        await call_asgi(self.mw, "PATCH", ui)
+        self.assertEqual(await self.get(ui), b"new")
+        self.assertEqual(await self.get(config), b"old")
+        for method, route in (("PUT", ui), ("POST", "/api/gateway-connections/other"),
+                              ("POST", "/api/profiles/active"), ("POST", "/auth/password-login")):
+            self.value = route.encode()
+            await call_asgi(self.mw, method, route)
+            for path in (ui, config):
+                self.assertEqual(await self.get(path), self.value)
+
+    async def test_slow_boot_logs_are_bounded_and_omit_queries(self):
+        logs = []
+        self.perf._connection_log = logs.append
+        now = 0.0
+        self.perf.time = types.SimpleNamespace(monotonic=lambda: now)
+
+        async def backend(scope, receive, send):
+            nonlocal now
+            now += 0.75
+            await self.reply(send, b"private")
+
+        self.mw.app = backend
+        for n in range(2):
+            await self.get(f"/api/status?private={n}")
+        await self.get("/api/sessions/private")
+        await self.get("/api/tools/toolsets?private=1")
+        await self.get("/api/tools/toolsets/private/config")
+        await call_asgi(self.mw, "POST", "/api/webapp/socket-ticket?private=1")
+        now += 30
+        await self.get("/api/status?private=2")
+        self.assertEqual(logs, ["slow_read_ms=750 path=/api/status",
+                                "slow_read_ms=750 path=/api/tools/toolsets",
+                                "slow_ticket_ms=750", "slow_read_ms=750 path=/api/status"])
 
     async def test_write_clears_reads_started_before_commit(self):
         entered, release = asyncio.Event(), asyncio.Event()
@@ -739,6 +1086,95 @@ class TestCacheRegressions(unittest.IsolatedAsyncioTestCase):
         await self.get("/api/model/options?refresh=1")
         self.assertEqual(json.loads(await self.get(path))["auto_context_length"], 360000)
 
+    def patch_resolver(self, resolver, budget="0.02"):
+        models = types.SimpleNamespace(
+            _bounded_context_length_probe=lambda *args: self.fail("unexpected nested resolver"),
+            _context_length_with_endpoint_key=resolver,
+            _MODEL_INFO_PROBE_BUDGET_S=5.0,
+        )
+        with patch.dict(sys.modules, {"hermes_cli.web_routers.models": models}):
+            with patch.dict(os.environ, HERMES_FNOS_MODEL_PROBE_BUDGET_S=budget):
+                self.perf._patch_model_info_probe()
+        return models._bounded_context_length_probe
+
+    async def test_slow_probe_single_flight_late_result_and_profile_context(self):
+        home = ContextVar("home", default="wrong")
+        home.set("active")
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+
+        def resolve(*args):
+            calls.append(home.get())
+            entered.set()
+            if not release.wait(3):
+                raise TimeoutError
+            return 128000
+
+        probe = self.patch_resolver(resolve, budget="")
+        self.perf.time = types.SimpleNamespace(monotonic=lambda: 100.0)
+
+        async def backend(scope, receive, send):
+            length = await asyncio.to_thread(probe, "m", {}, "url", "provider")
+            await self.reply(send, json.dumps({"auto_context_length": length}).encode())
+
+        self.mw.app = backend
+        path = "/api/model/info"
+        try:
+            first = await asyncio.wait_for(self.get(path), 1)
+            self.assertEqual(json.loads(first)["auto_context_length"], 0)
+            self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+            self.assertEqual(await self.get(path + "?n=2"), first)
+            self.assertEqual(calls, ["active"])
+        finally:
+            release.set()
+        self.perf.time.monotonic = lambda: 101.1
+        self.assertEqual(json.loads(await self.get(path))["auto_context_length"], 128000)
+        self.assertEqual(calls, ["active"])
+
+    async def test_probe_worker_limit_and_refresh_during_lookup(self):
+        calls, workers = [], []
+        release = threading.Event()
+
+        def resolve(model, *args):
+            calls.append(model)
+            workers.append(threading.current_thread())
+            if len(calls) <= 2:
+                release.wait(3)
+                return 32000
+            return 64000
+
+        probe = self.patch_resolver(resolve, budget="0.1")
+        try:
+            for model in ("a", "b", "c"):
+                self.assertEqual(await asyncio.to_thread(probe, model, {}, "url", "p"), 0)
+            self.assertCountEqual(calls, ["a", "b"])
+            await self.get("/api/model/options?refresh=true")
+        finally:
+            release.set()
+            for worker in workers:
+                await asyncio.to_thread(worker.join, 1)
+        self.assertEqual(probe("a", {}, "url", "p"), 64000)
+        self.assertEqual(len(calls), 3)
+
+    async def test_probe_failure_backoff_then_fast_success(self):
+        results = iter([0, 96000])
+
+        def resolve(*args):
+            value = next(results)
+            if not value:
+                raise OSError("offline")
+            return value
+
+        self.perf.time = types.SimpleNamespace(monotonic=lambda: 100.0)
+        probe = self.patch_resolver(resolve, budget="0.5")
+        args = ("m", {}, "url", "p")
+        self.assertEqual(probe(*args), 0)
+        self.perf.time.monotonic = lambda: 103.0
+        self.assertEqual(probe(*args), 0)
+        self.perf.time.monotonic = lambda: 106.0
+        self.assertEqual(probe(*args), 96000)
+        self.assertEqual(probe(*args), 96000)
+
     async def test_probe_tracks_named_profile_files(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
@@ -767,6 +1203,30 @@ class TestCacheRegressions(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.04)
         self.assertFalse(self.mw._read_cache)
         self.assertIsNone(self.mw._sweep_handle)
+
+    async def test_idle_static_cache_expires_without_api_reads(self):
+        self.perf._READ_CACHE_SWEEP_S = 0.01
+        self.perf.time = types.SimpleNamespace(monotonic=lambda: 100.0)
+        cache = self.mw._asset_cache
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "assets").mkdir()
+            path = root / "assets/main.js"
+            path.write_bytes(b"test")
+            gz = path.with_name("main.js.gz")
+            gz.write_bytes(gzip.compress(b"test"))
+            self.mw._web_dist = lambda: root
+            await call_asgi(self.mw, "GET", "/assets/main.js", [(b"accept-encoding", b"gzip")])
+            self.perf.time.monotonic = lambda: 340.0
+            self.assertEqual(cache.get(gz.resolve(), gz.stat().st_mtime_ns, gz.stat().st_size), gz.read_bytes())
+            self.perf.time.monotonic = lambda: 401.0
+            await asyncio.sleep(0.05)
+            self.assertTrue(cache)
+            self.perf.time.monotonic = lambda: 641.0
+            await asyncio.sleep(0.05)
+            self.assertFalse(cache)
+            self.assertEqual(cache._total_bytes, 0)
+            self.assertIsNone(self.mw._sweep_handle)
 
     async def test_head_never_seeds_empty_get_and_matches_encoding(self):
         for size in (7, 2000):

@@ -245,6 +245,32 @@ _I18N_GUARD_MARKER = 'id="hermes-fnos-i18n-guard"'
 _I18N_GUARD_SCRIPT = """<script id="hermes-fnos-i18n-guard">(function(){try{var K="hermes.fnos.display.language";function defLang(){var n=(navigator.language||"").toLowerCase();if(n.indexOf("zh-tw")===0||n.indexOf("zh-hk")===0||n.indexOf("zh-mo")===0||n.indexOf("zh-hant")===0)return"zh-hant";if(n.indexOf("zh")===0)return"zh";return"zh"}function readLocal(){try{var v=localStorage.getItem(K);return v&&v.trim()?v.trim():""}catch(e){return""}}function writeLocal(v){try{if(typeof v==="string"&&v.trim())localStorage.setItem(K,v.trim())}catch(e){}}var origFetch=window.fetch;if(typeof origFetch!=="function")return;window.fetch=function(input,init){var url="";try{url=typeof input==="string"?input:(input&&typeof input.url==="string"?input.url:String(input||""))}catch(e){}var method=((init&&init.method)||(input&&input.method)||"GET").toUpperCase();var isCfg=url.indexOf("/api/config")!==-1&&(url.indexOf("/api/config/")===-1);if(isCfg&&method==="PUT"&&init&&typeof init.body==="string"){try{var body=JSON.parse(init.body);var lang=body&&body.config&&body.config.display&&body.config.display.language;if(typeof lang==="string"&&lang.trim())writeLocal(lang)}catch(e){}}var p=origFetch.apply(this,arguments);if(isCfg&&method==="GET"&&url.indexOf("include_defaults=false")!==-1){return p.then(function(resp){if(!resp||!resp.ok)return resp;return resp.clone().json().then(function(data){if(!data||typeof data!=="object")return resp;var cur=data.display&&typeof data.display==="object"?data.display.language:"";if(typeof cur==="string"&&cur.trim()){writeLocal(cur);return resp}var chosen=readLocal()||defLang();var nextDisplay=Object.assign({},data.display&&typeof data.display==="object"?data.display:{},{language:chosen});var nextData=Object.assign({},data,{display:nextDisplay});var hdrs=new Headers(resp.headers);hdrs.delete("content-length");hdrs.set("content-type","application/json; charset=utf-8");return new Response(JSON.stringify(nextData),{status:resp.status,statusText:resp.statusText,headers:hdrs})}).catch(function(){return resp})})}return p}}catch(e){}})();</script>"""
 
 
+# The Webapp bridge reports its backend location as a remote-display reason.
+# Filter only that stub value, not real desktop GPU warnings or other toasts.
+_BROWSER_DISPLAY_MARKER = 'id="hermes-fnos-browser-display"'
+_BROWSER_DISPLAY_SCRIPT = """<script id="hermes-fnos-browser-display">
+(() => {
+  const root = document.documentElement;
+  function install() {
+    if (root.dataset.hermesDesktopHost !== 'browser') return false;
+    const bridge = window.hermesDesktop;
+    const reason = bridge && bridge.getRemoteDisplayReason;
+    if (typeof reason === 'function' && !Object.isFrozen(bridge)) {
+      bridge.getRemoteDisplayReason = async function (...args) {
+        const value = await reason.apply(this, args);
+        return value === 'Browser-hosted Desktop uses this server as its backend' ? null : value;
+      };
+    }
+    return true;
+  }
+  // The bridge sets the host attribute immediately after assigning hermesDesktop,
+  // before React mounts. Leave the immutable, hashed JS chunks untouched.
+  if (install()) return;
+  const observer = new MutationObserver(() => { if (install()) observer.disconnect(); });
+  observer.observe(root, {attributes: true, attributeFilter: ['data-hermes-desktop-host']});
+})();
+</script>"""
+
 _MODULEPRELOAD_MARKER = 'data-hermes-fnos-preload="1"'
 _MODULEPRELOAD_PREFIXES: tuple[str, ...] = (
     "main-",
@@ -340,6 +366,11 @@ def patch_webapp_notranslate(dist_dir: Path) -> bool:
             count=1,
             flags=re.IGNORECASE,
         )
+    if _BROWSER_DISPLAY_MARKER not in text:
+        text = re.sub(
+            r"(<head[^>]*>)", lambda m: m.group(1) + "\n" + _BROWSER_DISPLAY_SCRIPT,
+            text, count=1, flags=re.IGNORECASE,
+        )
     if 'translate="no"' not in text:
         text = re.sub(
             r"<html\b([^>]*)>",
@@ -369,7 +400,7 @@ def patch_webapp_notranslate(dist_dir: Path) -> bool:
         )
         preload_block = "\n".join(hint_lines)
         text = re.sub(
-            r"(</head>)",
+            r"[ \t]*(</head>)",
             lambda m: preload_block + "\n" + m.group(1),
             cleaned_text,
             count=1,
