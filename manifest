@@ -1,5 +1,5 @@
 appname               = com.hermes.agent
-version               = 1.0.8-12
+version               = 1.1.0
 display_name          = Hermes Agent
 desc                  = <p><b>Hermes Agent</b>（上游原版开源自主 AI Agent，Nous Research / MIT 协议）飞牛 fnOS 原生应用版，<b>无需 Docker 容器</b>，直接以非 root 独立沙箱工具链运行。</p><p><b>核心特性</b><br>1. <b>原生隔离运行时</b>：通过上游官方 <code>pm</code> + <code>uv</code> 托管独立的 Python 3.14 与 Node 运行环境，不修改飞牛系统 Python 或宿主机依赖。<br>2. <b>开箱即用 Web 工作台 + Gateway</b>：启动即提供 Hermes 官方 Webapp 工作台（默认端口 <code>9120</code>），内置用户名/密码鉴权保护，原生支持多轮对话、长期记忆、Skills、定时任务、MCP 以及 Telegram / Discord / 飞书 / 钉钉 / 企业微信等消息通道。<br>3. <b>双轨持续更新，数据永不丢失</b>：Hermes 源码与虚拟环境部署在可写数据区，既支持随时原地执行官方 <code>hermes update</code> 紧跟上游最新版，也支持后续飞牛 <code>.fpk</code> 无损升级；API 密钥、记忆、对话记录与 Skills 独立保存在私有数据目录，共享目录 <code>hermes/workspace</code> 可在飞牛文件管理中直接访问。</p><p>上游开源项目：https://github.com/NousResearch/hermes-agent</p>
 platform              = x86
