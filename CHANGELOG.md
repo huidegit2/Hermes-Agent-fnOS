@@ -1,5 +1,11 @@
 # 更新日志 (CHANGELOG)
 
+## [1.1.1] - 2026-12-24
+
+- 自动同步上游 [NousResearch/hermes-agent v1.1.1](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.1)
+- 同步上游官方 `install.sh`、图标资源与 `pm/lock.json` 中的 `uv` 版本校验值
+- 自动预编译跨平台静态 Webapp 前端与 `x86_64` 离线种子并发布双架构 `.fpk`
+
 ## [1.1.0] - 2026-12-24
 
 - 自动同步上游 [NousResearch/hermes-agent v1.1.0](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.0)
