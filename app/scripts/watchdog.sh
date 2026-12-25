@@ -51,80 +51,31 @@ on_signal() {
 
 trap on_signal TERM INT HUP
 
-wait_for_update_lock_clear() {
-    local waited=0
-    local max_wait=180
-    while [ "$STOP_REQUESTED" -eq 0 ] && [ "$waited" -lt "$max_wait" ]; do
-        local busy=0
-        local lp
-        for lp in "$INSTALL_DIR/.git/hermes-update.lock" "$INSTALL_DIR/.hermes-update.lock"; do
-            if [ -f "$lp" ]; then
-                if command -v flock >/dev/null 2>&1; then
-                    if ! flock -n "$lp" true 2>/dev/null; then
-                        busy=1
-                    fi
-                fi
-            fi
-        done
-        if [ "$busy" -eq 0 ]; then
-            return 0
-        fi
-        sleep 2
-        waited=$((waited + 2))
-    done
-}
-
-load_runtime_env() {
-    if [ -f "$RUNTIME_ENV" ]; then
-        # shellcheck disable=SC1090
-        . "$RUNTIME_ENV"
-    fi
-}
-
-sync_before_respawn() {
-    if [ -f "$SUPERVISOR_PY" ] && command -v python3 >/dev/null 2>&1; then
-        if ! HERMES_APP_DIR="$APP_DIR" \
-            TRIM_PKGVAR="$VAR_DIR" \
-            TRIM_DATA_SHARE_PATHS="${TRIM_DATA_SHARE_PATHS:-}" \
-            HERMES_REPO_URL="${HERMES_REPO_URL:-}" \
-            UV_INDEX_URL="${UV_INDEX_URL:-}" \
-            PIP_INDEX_URL="${PIP_INDEX_URL:-}" \
-            python3 "$SUPERVISOR_PY" --sync-only; then
-            log_msg "Gateway configuration sync failed; stopping watchdog to avoid starting with stale settings"
+# The same Python entry point as the Rust watchdog waits for update locks,
+# repairs the runtime and publishes a complete environment on every restart.
+BACKOFF=2
+FIRST_RUN=1
+while [ "$STOP_REQUESTED" -eq 0 ]; do
+    if [ "$FIRST_RUN" -eq 0 ]; then
+        python3 "$SUPERVISOR_PY" --prepare </dev/null &
+        CHILD_PID=$!
+        wait "$CHILD_PID"
+        RC=$?
+        CHILD_PID=""
+        if [ "$RC" -ne 0 ]; then
+            log_msg "Gateway 配置或自检失败 (exit $RC)，停止自动拉起。"
             exit 78
         fi
     fi
-    load_runtime_env
-}
-
-load_runtime_env
-
-BACKOFF=2
-FIRST_RUN=1
-
-while [ "$STOP_REQUESTED" -eq 0 ]; do
-    if [ "$FIRST_RUN" -eq 0 ]; then
-        sync_before_respawn
-    fi
     FIRST_RUN=0
-
-    HERMES_BIN="${HERMES_BIN:-$INSTALL_DIR/.hermes/bin/hermes}"
-    if [ ! -x "$HERMES_BIN" ]; then
-        log_msg "未找到可执行启动器 $HERMES_BIN，切换回 Python 引导器执行自愈..."
-        if [ -f "$SUPERVISOR_PY" ] && command -v python3 >/dev/null 2>&1; then
-            exec python3 "$SUPERVISOR_PY"
-        fi
-        exit 1
-    fi
-
-    log_msg "轻量守护启动 Hermes Agent Gateway + Webapp (0.0.0.0:${HERMES_PORT:-9120}, MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2}, LOWMEM=${HERMES_FNOS_LOWMEM:-1}, WEBAPP_DIST=${HERMES_WEBAPP_DIST:-<default>})..."
+    log_msg "轻量守护启动 Hermes Agent Gateway + Webapp…"
     STARTED_AT=$(date +%s)
 
+    runner=(/bin/bash -ec 'source "$1"; exec "$HERMES_BIN" gateway run --replace' gateway "$RUNTIME_ENV")
     if command -v setsid >/dev/null 2>&1; then
-        (cd "$INSTALL_DIR" && exec setsid "$HERMES_BIN" gateway run --replace) </dev/null &
-    else
-        (cd "$INSTALL_DIR" && exec "$HERMES_BIN" gateway run --replace) </dev/null &
+        runner=(setsid "${runner[@]}")
     fi
+    (cd "$INSTALL_DIR" && exec "${runner[@]}") </dev/null &
     CHILD_PID=$!
     printf '%s\n' "$CHILD_PID" > "$CHILD_PID_FILE" 2>/dev/null || true
 
@@ -145,12 +96,11 @@ while [ "$STOP_REQUESTED" -eq 0 ]; do
 
     NOW=$(date +%s)
     UPTIME=$((NOW - STARTED_AT))
-    if [ "$UPTIME" -gt 60 ]; then
+    if [ "$UPTIME" -ge 60 ]; then
         BACKOFF=2
     fi
 
     log_msg "Hermes Gateway 已退出 (exit $RC，运行 ${UPTIME}s)，等待更新锁释放并在 ${BACKOFF}s 后自动拉起..."
-    wait_for_update_lock_clear
 
     i=0
     while [ "$STOP_REQUESTED" -eq 0 ] && [ "$i" -lt "$BACKOFF" ]; do

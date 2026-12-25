@@ -1,0 +1,53 @@
+"""Run the normal write through the checkout's own configuration API."""
+from __future__ import annotations
+
+from pathlib import Path
+import re
+import sys
+
+
+def configure(port: int, first_boot: bool) -> None:
+    sys.path.insert(0, str(Path.cwd()))
+    from hermes_cli import config
+
+    read = getattr(config, 'require_readable_config_before_write', config.read_raw_config)
+    raw = read()
+    if not isinstance(raw, dict):
+        raise ValueError('config.yaml 顶层必须为映射')
+    cfg = config.load_config()
+    preserve = set()
+
+    def put(section, name, value, *, override=False):
+        original = raw.get(section) or {}
+        if not isinstance(original, dict):
+            raise ValueError(f'config.yaml 中的 {section} 必须为映射')
+        if override or name not in original:
+            cfg.setdefault(section, {})[name] = value
+            preserve.add((section, name))
+
+    for key, value in {'enabled': True, 'host': '0.0.0.0', 'port': port}.items():
+        put('webapp', key, value, override=True)
+    put('display', 'language', 'zh')
+    if first_boot:
+        put('plugins', 'disabled', ['google', 'hermes-mobile-app-connector', 'qqbot', 'weixin'])
+        put('curator', 'enabled', False)
+    config.save_config(cfg, preserve_keys=preserve)
+    actual = read().get('webapp', {})
+    if actual.get('port') != port or actual.get('enabled') is not True or actual.get('host') != '0.0.0.0':
+        raise RuntimeError('Webapp 配置未成功写入')
+
+
+def initialize_basic(path: Path, port: int) -> None:
+    """Without the managed YAML reader, append only to a simple flat mapping."""
+    from deployment import atomic_text
+    text = path.read_text(encoding='utf-8') if path.exists() else ''
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        if not re.fullmatch(r'(?!webapp\s*:|display\s*:)[\w-]+:\s+[\w./-]+\s*', line):
+            raise RuntimeError('缺少托管 Python，无法合并已有 config.yaml。已保留原文件，请修复运行环境。')
+    atomic_text(path, text + f'\nwebapp:\n  enabled: true\n  host: 0.0.0.0\n  port: {port}\n\ndisplay:\n  language: zh\n')
+
+
+if __name__ == '__main__':
+    configure(int(sys.argv[1]), sys.argv[2] == '1')

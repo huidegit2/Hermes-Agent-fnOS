@@ -7,10 +7,14 @@ Hermes-Agent-fnOS/
 ├── .github/workflows/
 │   ├── ci.yml                # Push / PR 静态检查、LF/BOM 校验与单元测试
 │   ├── release.yml           # 构建 Full x86_64 + 静态前端 + Slim x86_64/arm64 + 离线 E2E + 发布 Release
-│   └── sync-upstream.yml     # 每日自动检查 NousResearch/hermes-agent 新版并链式触发 release.yml
+│   └── sync-upstream.yml     # 每 6 小时自动检查 NousResearch/hermes-agent 新版并链式触发 release.yml
 ├── app/
 │   ├── scripts/install.sh    # 同步自上游的官方安装脚本（纯 LF，无 BOM）
-│   ├── server/supervisor.py  # 零三方依赖的 Python 3 守护壳、引导/更新门户与低内存调优
+│   ├── server/supervisor.py  # 系统 Python 3 引导、维护门户和 Gateway 启动准备
+│   ├── server/offline_seed.py # Full 暂存、重定位和运行时切换
+│   ├── server/webapp_dist.py  # 上游构建摘要匹配、前端装配和预压缩
+│   ├── server/callbacks.py    # 向导配置写入与回滚
+│   ├── server/portal_perf*.py # 请求缓存、静态资源、模型探测和 Gateway 扩展
 │   └── ui/                   # 飞牛桌面快捷入口配置与官方图标
 ├── assets/                   # 上游原始矢量与高分辨率 PNG 图标
 ├── cmd/                      # 飞牛生命周期回调（main、install/config/upgrade/uninstall）
@@ -21,6 +25,7 @@ Hermes-Agent-fnOS/
 │   ├── e2e_offline_test.sh   # 异路径离线解压、重定位、鉴权与 Gateway HTTP 200 端到端测试
 │   ├── fix_lf.py             # 统一清理 BOM 与 CRLF 并修正脚本执行权限
 │   ├── generate_icons.py     # 由官方源图生成飞牛所需的 64x64 / 256x256 PNG
+│   ├── reconcile_release.py  # 在定时同步前检查并补建未完成的发布
 │   ├── sync_upstream.py      # 自动对比并同步上游 Release、install.sh、图标与 uv SHA256
 │   └── update_fnpack.py      # 校验并按 FnDepot V2 规范自动更新根目录 fnpack.json
 ├── tests/                    # 单元测试套件（supervisor、mirror、uninstall、fnpack）
@@ -33,7 +38,7 @@ Hermes-Agent-fnOS/
 
 构建机需要 Rust stable（至少 1.89，含 Cargo）、Linux 链接器。安装端仍需要系统 Python 3 和 Bash，不需要 Rust。`HERMES_BUILD_NATIVE=0` 可以构建不包含原生组件的兼容包；测试兼容包时也设置该变量。默认构建不会在编译失败时悄悄跳过 Rust。
 
-- **启动**：`cmd/main` 检查 `runtime/bin/hermes-fnos --check`，缺失或无法执行时走原有 Python → Bash 路径。原生守护进程持有 supervisor PID，等待更新锁，调用一次性 `supervisor.py --prepare` 做安装、自检、修复和配置同步，再启动独立进程组。配置失败或退出码 78 不重启，其他退出退避 2–60 秒。更新仍由上游执行，没有新增独立的完整安装回滚。`HERMES_FNOS_NATIVE_WATCHDOG=0` 禁用。
+- **启动**：`cmd/main` 检查 `runtime/bin/hermes-fnos --check`，缺失或无法执行时走原有 Python → Bash 路径。原生守护进程持有 supervisor PID，等待更新锁，调用一次性 `supervisor.py --prepare` 做安装、自检、修复和配置同步，再启动独立进程组。配置失败或退出码 78 不重启，其他退出退避 2–60 秒。Bash 回退使用同一准备入口。Full 运行时切换自检失败时回滚，上游原地更新仍由上游管理。`HERMES_FNOS_NATIVE_WATCHDOG=0` 禁用。
 - **目录**：`portal_native.py` 通过虚拟环境钩子加载 `runtime/lib/_fnos_catalog.abi3.so`（CPython 3.10+）。只在 Gateway 导入 `agent.models_dev` 时装配，保留上游网络、ETag、别名、配置覆盖及异常处理。磁盘快照只保存原始文本、索引和提供商字段，按需解析单条记录；网络刷新仍会短暂生成完整字典，写入验证通过才压缩。`HERMES_FNOS_NATIVE_CATALOG=0` 禁用。
 - **静态文件**：`HERMES_FNOS_NATIVE_WEB=1` 开启实验路径（默认关闭，需要 Web 性能中间件）。仅为已匹配的预压缩资源提供 Rust 文件定位、校验和读取，沿用 ASGI 的响应头、缓存和流控。没有额外 TCP 端口或反向代理，不接管登录、API、WebSocket 或 SSE。以上变量在启动 `cmd/main` 前设置，修改后需重启。
 
@@ -121,3 +126,10 @@ FNPACK_CERT=/path/to/developer.crt \
 
 - **手动检查/同步上游**：在仓库 **Actions → Sync Upstream Hermes Agent → Run workflow**，留空即自动追踪最新稳定版，也可指定 `v1.0.x` 或勾选 `force` 强制重发。
 - **手动重新构建当前版本**：在 **Actions → Build and Release FPK → Run workflow**，可勾选 `dry_run` 仅跑构建与 E2E 而不覆盖 Release。
+
+
+## 版本匹配与发布恢复
+
+封装版本可带数字修订号，例如 `1.1.1-1` 对应上游 `v1.1.1`。构建种子时检查缓存源码和标签，跳过会跟随最新稳定版的仓库更新阶段。运行时用托管 Node 执行上游 `freshness.mjs`，核对 `hermes-build.json` 中的 `inputs.sourceHash`。只在当前准备进程内缓存，更新或切换运行时后重新计算。
+
+定时同步会检查当前 manifest 对应的远端标签和 Release。若已有标签但缺少 Release 和索引记录，复用原提交重新构建。若只有索引缺失，先按发布清单验证两个 Slim 包，再写入 FnDepot。已有索引却缺少 Release、草稿、预发布或资产不全时保留现场，请按工作流警告人工核查。

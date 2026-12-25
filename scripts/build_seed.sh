@@ -17,8 +17,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CACHE_ROOT="${HERMES_BUILD_CACHE:-$ROOT/.build-cache}"
 
 REAL_HOME="$HOME"
-BUILD_VAR="$REAL_HOME/.cache/hermes-fnos-seed-root"
-rm -rf "$BUILD_VAR"
+mkdir -p "$REAL_HOME/.cache"
+BUILD_VAR="$(mktemp -d "$REAL_HOME/.cache/hermes-fnos-seed.XXXXXXXX")"
+trap 'rm -rf -- "$BUILD_VAR"' EXIT
 mkdir -p "$BUILD_VAR/userhome/.local/bin" "$BUILD_VAR/home/tools" "$BUILD_VAR/cache" "$BUILD_VAR/tmp" "$REAL_HOME/.cache/hermes-uv-cache"
 
 export HOME="$BUILD_VAR/userhome"
@@ -47,6 +48,11 @@ if [ ! -d "$EXT4_SRC/.git" ]; then
     else
         git clone --depth 1 --branch "v${UPSTREAM_VERSION}" https://github.com/NousResearch/hermes-agent.git "$EXT4_SRC"
     fi
+fi
+PIN="$(git -C "$EXT4_SRC" rev-parse --verify "refs/tags/v$UPSTREAM_VERSION^{commit}")"
+if [ "$(git -C "$EXT4_SRC" rev-parse HEAD)" != "$PIN" ] || [ -n "$(git -C "$EXT4_SRC" status --porcelain)" ]; then
+    echo "缓存源码不是干净的 v$UPSTREAM_VERSION，请检查 $EXT4_SRC" >&2
+    exit 1
 fi
 cp -a "$EXT4_SRC" "$BUILD_VAR/hermes-agent"
 
@@ -97,14 +103,12 @@ if [ -n "$BOOT_PY" ] && [ -x "$BOOT_PY" ]; then
     [ -f "$BUILD_VAR/hermes-agent/cli-config.yaml.example" ] && cp "$BUILD_VAR/hermes-agent/cli-config.yaml.example" "$HERMES_HOME/config.yaml"
     (cd "$BUILD_VAR/hermes-agent" && "$BOOT_PY" -I -B -X utf8 hermes_cli/source_completion.py --source "$BUILD_VAR/hermes-agent")
 else
-    bash "$ROOT/app/scripts/install.sh" \
-        --non-interactive \
-        --dir "$BUILD_VAR/hermes-agent" \
-        --hermes-home "$BUILD_VAR/home" \
-        --channel stable \
-        --skip-browser \
-        --skip-computer-use \
-        --no-gateway-service
+    # The repository stage follows the newest release. Keep the exact tag already cloned.
+    for stage in prerequisites venv python-deps config products complete; do
+        bash "$ROOT/app/scripts/install.sh" --stage "$stage" \
+            --non-interactive --dir "$BUILD_VAR/hermes-agent" --hermes-home "$BUILD_VAR/home" \
+            --channel stable --skip-browser --skip-computer-use --no-gateway-service
+    done
 fi
 
 HERMES_BIN="$BUILD_VAR/hermes-agent/.hermes/bin/hermes"
@@ -121,6 +125,10 @@ fi
 # Record update channel = stable so future `hermes update` tracks official releases
 (cd "$BUILD_VAR/hermes-agent" && "$HERMES_BIN" update --set-channel stable || true)
 
+if [ "$(git -C "$BUILD_VAR/hermes-agent" rev-parse HEAD)" != "$PIN" ]; then
+    echo "种子源码已偏离上游 v$UPSTREAM_VERSION，停止打包" >&2
+    exit 1
+fi
 unset FNPACK_KEY FNPACK_CERT
 
 echo "==> [Seed 4/5] 导出跨平台静态前端并清理临时缓存（保留 pm 必需工具链以保证 100% 离线秒开）..."

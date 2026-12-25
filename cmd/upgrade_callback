@@ -3,16 +3,11 @@
 ### Upgrade callback: preserve user data/runtime in $TRIM_PKGVAR and sync custom port to app/ui/config.
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-APP_DIR="${TRIM_APPDEST:-$(cd "$(dirname "$0")/.." && pwd)/app}"
+PKG_DIR="$(cd "$(dirname "$0")/.." && pwd)" || exit 1
+APP_DIR="${TRIM_APPDEST:-$PKG_DIR/app}"
 VAR_DIR="${TRIM_PKGVAR:-/tmp/hermes-agent-fnos}"
 
-if [ -f "$VAR_DIR/fnos.env" ]; then
-    # shellcheck disable=SC1090
-    . "$VAR_DIR/fnos.env" 2>/dev/null || true
-    UI_CONFIG="$APP_DIR/ui/config"
-    if [[ "${HERMES_PORT:-}" =~ ^[1-9][0-9]{3,4}$ ]] && [ "$HERMES_PORT" -ge 1024 ] && [ "$HERMES_PORT" -le 65535 ] && [ -f "$UI_CONFIG" ]; then
-        sed -i -E "s/\"port\"[[:space:]]*:[[:space:]]*\"[0-9]+\"/\"port\": \"$HERMES_PORT\"/g" "$UI_CONFIG" 2>/dev/null || true
-    fi
-fi
-
-exit 0
+WRITER="$APP_DIR/server/callbacks.py"
+[ -f "$WRITER" ] || WRITER="$PKG_DIR/app/server/callbacks.py"
+umask 077
+exec python3 -I "$WRITER" upgrade "$APP_DIR" "$VAR_DIR"

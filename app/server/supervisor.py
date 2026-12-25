@@ -13,7 +13,6 @@ Runs exclusively on the host's built-in Python 3 standard library.
 from __future__ import annotations
 
 import collections
-import gzip
 import hashlib
 from http.cookies import SimpleCookie
 import http.server
@@ -28,6 +27,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -38,6 +38,12 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 import portal_auth
 import portal_theme
+import offline_seed
+import gateway_env
+import webapp_dist
+import webapp_config
+from webapp_dist import _BROWSER_DISPLAY_MARKER, patch_webapp_notranslate, precompress_webapp_dist
+
 VAR_DIR = Path(os.environ.get("TRIM_PKGVAR") or "/tmp/hermes-agent-fnos")
 HOME_DIR = VAR_DIR / "userhome"
 HERMES_HOME = VAR_DIR / "home"
@@ -55,17 +61,10 @@ SEED_ARCHIVE_XZ = APP_DIR / "seed" / "hermes-seed.tar.xz"
 SEED_ARCHIVE_GZ = APP_DIR / "seed" / "hermes-seed.tar.gz"
 WEBAPP_DIST_ARCHIVE = APP_DIR / "seed" / "webapp-dist.tar.gz"
 PACKAGED_WEBAPP_DIR = VAR_DIR / "packaged-webapp" / "dist-webapp"
-PACKAGED_WEBAPP_STAMP = VAR_DIR / "packaged-webapp" / ".archive-stamp"
 INSTALL_SCRIPT = APP_DIR / "scripts" / "install.sh"
 WATCHDOG_SCRIPT = APP_DIR / "scripts" / "watchdog.sh"
 LOWMEM_PYTHONPATH = APP_DIR / "runtime" / "lowmem"
 UV_PIN_VERSION = "0.13.5"
-LOWMEM_DEFAULT_DISABLED_PLUGINS = [
-    "google",
-    "hermes-mobile-app-connector",
-    "qqbot",
-    "weixin",
-]
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 
@@ -152,7 +151,7 @@ def detect_target() -> str:
     return f"linux-{machine}"
 
 
-def build_subprocess_env(settings: dict[str, str]) -> dict[str, str]:
+def build_subprocess_env(settings: dict[str, str], *, renderer: bool = True) -> dict[str, str]:
     for d in (VAR_DIR, HOME_DIR, HOME_DIR / ".local" / "bin", HERMES_HOME, RUNTIME_DIR, CACHE_DIR, TMP_DIR):
         d.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
@@ -179,27 +178,10 @@ def build_subprocess_env(settings: dict[str, str]) -> dict[str, str]:
     env["PYTHONUTF8"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
     env["CI"] = "1"
-    # Low-RAM NAS optimizations (essential on 4 GB ARM64 RK3566 devices):
-    # - MALLOC_ARENA_MAX=2 prevents glibc multi-threaded arena RSS bloat (~100-180 MB savings)
-    # - MALLOC_MMAP/TRIM_THRESHOLD=64KB returns freed large buffers (e.g. 7 MB models_dev_cache) to OS
-    # - HERMES_FNOS_LOWMEM=1 + PYTHONPATH lowmem/sitecustomize.py runs periodic gc + malloc_trim(0)
-    # - Cap uv concurrency & Node heap so updates never exhaust RAM/Swap
-    env.setdefault("MALLOC_ARENA_MAX", "2")
-    env.setdefault("MALLOC_MMAP_THRESHOLD_", "65536")
-    env.setdefault("MALLOC_TRIM_THRESHOLD_", "65536")
-    env.setdefault("HERMES_FNOS_LOWMEM", "1")
-    env.setdefault("UV_CONCURRENT_DOWNLOADS", "2")
-    env.setdefault("UV_CONCURRENT_INSTALLS", "2")
-    env.setdefault("NODE_OPTIONS", "--max-old-space-size=512")
-    if LOWMEM_PYTHONPATH.is_dir():
-        existing_pp = env.get("PYTHONPATH", "")
-        parts = [p for p in existing_pp.split(":") if p]
-        if str(LOWMEM_PYTHONPATH) not in parts:
-            env["PYTHONPATH"] = f"{LOWMEM_PYTHONPATH}:{existing_pp}" if existing_pp else str(LOWMEM_PYTHONPATH)
-
-    # Point Hermes at our prebuilt static Webapp renderer so neither initial boot nor
-    # `hermes update` ever launches a 2 GB Vite/Babel build on low-RAM NAS hardware.
-    active_webapp_dist = resolve_active_webapp_dist()
+    gateway_env.tune_memory(env, LOWMEM_PYTHONPATH)
+    # Only advertise a renderer verified against this checkout.
+    env.pop("HERMES_WEBAPP_DIST", None)
+    active_webapp_dist = resolve_active_webapp_dist() if renderer else None
     if active_webapp_dist is not None:
         env["HERMES_WEBAPP_DIST"] = str(active_webapp_dist)
 
@@ -208,21 +190,7 @@ def build_subprocess_env(settings: dict[str, str]) -> dict[str, str]:
         existing_ld = env.get("LD_LIBRARY_PATH", "")
         env["LD_LIBRARY_PATH"] = f"{lib_dir}:{existing_ld}" if existing_ld else str(lib_dir)
 
-    proxy = settings.get("HERMES_PROXY", "").strip()
-    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
-        if proxy:
-            env[key] = proxy
-        else:
-            env.pop(key, None)
-    # Remove inherited index values so clearing a mirror or switching to direct mode works after watchdog exec.
-    for key in ("UV_INDEX_URL", "PIP_INDEX_URL"):
-        env.pop(key, None)
-    pypi_index = resolve_pypi_index(settings)
-    if pypi_index:
-        env["UV_INDEX_URL"] = pypi_index
-        env["PIP_INDEX_URL"] = pypi_index
-    env["NO_PROXY"] = "127.0.0.1,localhost,::1"
-    env["no_proxy"] = "127.0.0.1,localhost,::1"
+    gateway_env.configure_network(env, settings, resolve_pypi_index(settings))
     return env
 
 
@@ -231,211 +199,79 @@ def hermes_bin() -> Path:
 
 
 def resolve_active_webapp_dist() -> Path | None:
-    for cand in (PACKAGED_WEBAPP_DIR, INSTALL_DIR / "apps" / "desktop" / "dist-webapp"):
-        if (cand / "index.html").is_file():
-            return cand
+    if not hermes_bin().is_file():
+        return None
+    expected = webapp_dist.source_hash(INSTALL_DIR, RUNTIME_DIR, APP_DIR / 'runtime/lib')
+    checkout = INSTALL_DIR / 'apps/desktop/dist-webapp'
+    candidates = (PACKAGED_WEBAPP_DIR, checkout) if expected else (checkout,)
+    for candidate in candidates:
+        if webapp_dist.compatible(candidate, expected):
+            return candidate
     return None
+
+
+def install_bundled_webapp_dist(emit) -> bool:
+    active = resolve_active_webapp_dist()
+    if active:
+        return True
+    archive = WEBAPP_DIST_ARCHIVE if WEBAPP_DIST_ARCHIVE.is_file() else find_full_seed_archive()
+    if not archive:
+        return False
+    expected = webapp_dist.source_hash(INSTALL_DIR, RUNTIME_DIR, APP_DIR / 'runtime/lib')
+    if not expected:
+        emit('无法核对当前源码与随包前端，跳过替换。')
+        return False
+    try:
+        return webapp_dist.stage_renderer(archive, PACKAGED_WEBAPP_DIR, expected, emit,
+                                         full=archive != WEBAPP_DIST_ARCHIVE)
+    except (OSError, tarfile.TarError, EOFError) as exc:
+        raise RuntimeError(f'前端装配失败，已保留旧目录，请检查安装包和磁盘空间。{exc}') from exc
+
+
+def ensure_renderer(env, emit) -> Path:
+    if not install_bundled_webapp_dist(emit):
+        emit('没有与当前源码匹配的预编译前端，正在调用上游构建 Webapp…')
+        build_env = dict(env)
+        build_env.pop('HERMES_WEBAPP_DIST', None)
+        rc = run_logged_cmd([str(hermes_bin()), 'webapp', '--build-only'], build_env, emit, cwd=INSTALL_DIR)
+        if rc:
+            raise RuntimeError(f'Webapp 构建失败 (exit {rc})，请检查网络和可用内存，或安装匹配的 FPK。')
+    active = resolve_active_webapp_dist()
+    if not active:
+        raise RuntimeError('未找到与当前源码匹配的完整 Webapp，请检查构建日志。')
+    patch_webapp_notranslate(active)
+    env['HERMES_WEBAPP_DIST'] = str(active)
+    return active
 
 
 def webapp_dist_ready() -> bool:
     return resolve_active_webapp_dist() is not None
 
 
-_I18N_GUARD_MARKER = 'id="hermes-fnos-i18n-guard"'
-_I18N_GUARD_SCRIPT = """<script id="hermes-fnos-i18n-guard">(function(){try{var K="hermes.fnos.display.language";function defLang(){var n=(navigator.language||"").toLowerCase();if(n.indexOf("zh-tw")===0||n.indexOf("zh-hk")===0||n.indexOf("zh-mo")===0||n.indexOf("zh-hant")===0)return"zh-hant";if(n.indexOf("zh")===0)return"zh";return"zh"}function readLocal(){try{var v=localStorage.getItem(K);return v&&v.trim()?v.trim():""}catch(e){return""}}function writeLocal(v){try{if(typeof v==="string"&&v.trim())localStorage.setItem(K,v.trim())}catch(e){}}var origFetch=window.fetch;if(typeof origFetch!=="function")return;window.fetch=function(input,init){var url="";try{url=typeof input==="string"?input:(input&&typeof input.url==="string"?input.url:String(input||""))}catch(e){}var method=((init&&init.method)||(input&&input.method)||"GET").toUpperCase();var isCfg=url.indexOf("/api/config")!==-1&&(url.indexOf("/api/config/")===-1);if(isCfg&&method==="PUT"&&init&&typeof init.body==="string"){try{var body=JSON.parse(init.body);var lang=body&&body.config&&body.config.display&&body.config.display.language;if(typeof lang==="string"&&lang.trim())writeLocal(lang)}catch(e){}}var p=origFetch.apply(this,arguments);if(isCfg&&method==="GET"&&url.indexOf("include_defaults=false")!==-1){return p.then(function(resp){if(!resp||!resp.ok)return resp;return resp.clone().json().then(function(data){if(!data||typeof data!=="object")return resp;var cur=data.display&&typeof data.display==="object"?data.display.language:"";if(typeof cur==="string"&&cur.trim()){writeLocal(cur);return resp}var chosen=readLocal()||defLang();var nextDisplay=Object.assign({},data.display&&typeof data.display==="object"?data.display:{},{language:chosen});var nextData=Object.assign({},data,{display:nextDisplay});var hdrs=new Headers(resp.headers);hdrs.delete("content-length");hdrs.set("content-type","application/json; charset=utf-8");return new Response(JSON.stringify(nextData),{status:resp.status,statusText:resp.statusText,headers:hdrs})}).catch(function(){return resp})})}return p}}catch(e){}})();</script>"""
-
-
-# The Webapp bridge reports its backend location as a remote-display reason.
-# Filter only that stub value, not real desktop GPU warnings or other toasts.
-_BROWSER_DISPLAY_MARKER = 'id="hermes-fnos-browser-display"'
-_BROWSER_DISPLAY_SCRIPT = """<script id="hermes-fnos-browser-display">
-(() => {
-  const root = document.documentElement;
-  function install() {
-    if (root.dataset.hermesDesktopHost !== 'browser') return false;
-    const bridge = window.hermesDesktop;
-    const reason = bridge && bridge.getRemoteDisplayReason;
-    if (typeof reason === 'function' && !Object.isFrozen(bridge)) {
-      bridge.getRemoteDisplayReason = async function (...args) {
-        const value = await reason.apply(this, args);
-        return value === 'Browser-hosted Desktop uses this server as its backend' ? null : value;
-      };
-    }
-    return true;
-  }
-  // The bridge sets the host attribute immediately after assigning hermesDesktop,
-  // before React mounts. Leave the immutable, hashed JS chunks untouched.
-  if (install()) return;
-  const observer = new MutationObserver(() => { if (install()) observer.disconnect(); });
-  observer.observe(root, {attributes: true, attributeFilter: ['data-hermes-desktop-host']});
-})();
-</script>"""
-
-_MODULEPRELOAD_MARKER = 'data-hermes-fnos-preload="1"'
-_MODULEPRELOAD_PREFIXES: tuple[str, ...] = (
-    "main-",
-    "browser-transport-",
-    "vendor-react-",
-    "sdk-",
-)
-_PREFETCH_PREFIXES: tuple[str, ...] = (
-    "settings-general-",
-)
-
-
-def _select_modulepreload_assets(dist_dir: Path, html_text: str) -> tuple[list[str], list[str]]:
-    """Select core boot JS chunks for <link rel="modulepreload"> and Settings chunk for
-    low-priority idle <link rel="prefetch"> under dist-webapp/assets.
-
-    Breaks the serial waterfall where entry.js waits for GET /api/ui-preferences before
-    dynamically importing main-*.js and browser-transport-*.js (~7 MB combined), while
-    warming Settings JS in the background at idle priority without contending with first paint.
-    """
-    assets_dir = dist_dir / "assets"
-    if not assets_dir.is_dir():
-        return [], []
-    preload_buckets: dict[str, list[str]] = {p: [] for p in _MODULEPRELOAD_PREFIXES}
-    prefetch_buckets: dict[str, list[str]] = {p: [] for p in _PREFETCH_PREFIXES}
-    try:
-        for entry in sorted(assets_dir.iterdir(), key=lambda p: p.name):
-            if not entry.is_file() or entry.is_symlink():
-                continue
-            name = entry.name
-            if not name.endswith(".js"):
-                continue
-            matched = False
-            for prefix in _MODULEPRELOAD_PREFIXES:
-                if name.startswith(prefix):
-                    preload_buckets[prefix].append(name)
-                    matched = True
-                    break
-            if not matched:
-                for prefix in _PREFETCH_PREFIXES:
-                    if name.startswith(prefix):
-                        prefetch_buckets[prefix].append(name)
-                        break
-    except OSError:
-        return [], []
-    preloads: list[str] = []
-    for prefix in _MODULEPRELOAD_PREFIXES:
-        for name in preload_buckets[prefix]:
-            if name in html_text:
-                continue
-            preloads.append(name)
-            if len(preloads) >= 6:
-                break
-        if len(preloads) >= 6:
-            break
-    prefetches: list[str] = []
-    for prefix in _PREFETCH_PREFIXES:
-        for name in prefetch_buckets[prefix]:
-            if name in html_text or name in preloads:
-                continue
-            prefetches.append(name)
-            if len(prefetches) >= 3:
-                break
-    return preloads, prefetches
-
-
-def patch_webapp_notranslate(dist_dir: Path) -> bool:
-    """Patch Webapp index.html for fnOS:
-    1) Prevent browser auto-translate extensions from mutating React 19 text nodes (insertBefore crash).
-    2) Inject lightweight i18n guard so Webapp defaults to Simplified Chinese and persists language
-       switches across browser refreshes even when behind reverse proxies or cold-start races.
-    3) Inject <link rel="modulepreload"> for core JS chunks (main, browser-transport, vendor-react, sdk)
-       so the browser downloads them in parallel with entry.js and /api/ui-preferences.
-    """
-    index_html = dist_dir / "index.html"
-    if not index_html.is_file():
-        return False
-    orig_text = index_html.read_text(encoding="utf-8", errors="replace")
-    text = orig_text
-    if 'name="google" content="notranslate"' not in text:
-        text = re.sub(
-            r"(<head[^>]*>)",
-            r'\1\n<meta name="google" content="notranslate">',
-            text,
-            count=1,
-            flags=re.IGNORECASE,
-        )
-    if _I18N_GUARD_MARKER not in text:
-        text = re.sub(
-            r"(<head[^>]*>)",
-            lambda m: m.group(1) + "\n" + _I18N_GUARD_SCRIPT,
-            text,
-            count=1,
-            flags=re.IGNORECASE,
-        )
-    if _BROWSER_DISPLAY_MARKER not in text:
-        text = re.sub(
-            r"(<head[^>]*>)", lambda m: m.group(1) + "\n" + _BROWSER_DISPLAY_SCRIPT,
-            text, count=1, flags=re.IGNORECASE,
-        )
-    if 'translate="no"' not in text:
-        text = re.sub(
-            r"<html\b([^>]*)>",
-            lambda m: f'<html{m.group(1)} translate="no" class="notranslate">' if "class=" not in m.group(1) else f'<html{m.group(1)} translate="no">',
-            text,
-            count=1,
-            flags=re.IGNORECASE,
-        )
-
-    # Refresh modulepreload links cleanly on every upgrade / hermes update so hashes never go stale.
-    cleaned_text = re.sub(
-        r'[ \t]*<link\b[^>]*data-hermes-fnos-preload="1"[^>]*>\r?\n?',
-        "",
-        text,
-        flags=re.IGNORECASE,
-    )
-    preload_names, prefetch_names = _select_modulepreload_assets(dist_dir, cleaned_text)
-    if (preload_names or prefetch_names) and re.search(r"</head>", cleaned_text, flags=re.IGNORECASE):
-        asset_prefix = "./assets/" if "./assets/" in cleaned_text else "/assets/"
-        hint_lines = [
-            f'<link rel="modulepreload" crossorigin href="{asset_prefix}{name}" {_MODULEPRELOAD_MARKER}>'
-            for name in preload_names
-        ]
-        hint_lines.extend(
-            f'<link rel="prefetch" as="script" crossorigin href="{asset_prefix}{name}" {_MODULEPRELOAD_MARKER}>'
-            for name in prefetch_names
-        )
-        preload_block = "\n".join(hint_lines)
-        text = re.sub(
-            r"[ \t]*(</head>)",
-            lambda m: preload_block + "\n" + m.group(1),
-            cleaned_text,
-            count=1,
-            flags=re.IGNORECASE,
-        )
-    else:
-        text = cleaned_text
-
-    if text != orig_text:
-        index_html.write_text(text, encoding="utf-8")
-        return True
-    return False
-
-
 def is_hermes_cli_installed(env: dict[str, str] | None = None) -> bool:
     hb = hermes_bin()
     if not (hb.is_file() and os.access(hb, os.X_OK)):
         return False
-    # Actually probe the launcher: an interrupted update or stale @appdata can leave
-    # an executable wrapper whose underlying Python interpreter is gone (exit 127).
+    # --version can query remote releases. Only a missing/broken runtime warrants repair.
     try:
-        probe_env = env if env is not None else build_subprocess_env(current_settings())
-        res = subprocess.run(
-            [str(hb), "--version"],
-            cwd=str(INSTALL_DIR) if INSTALL_DIR.is_dir() else None,
-            env=probe_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=20,
-            check=False,
-        )
-        return res.returncode == 0
-    except (OSError, subprocess.SubprocessError):
+        probe_env = env if env is not None else build_subprocess_env(current_settings(), renderer=False)
+        result = subprocess.run([str(hb), '--print-runtime-command'], cwd=INSTALL_DIR,
+                                env=probe_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=20, check=False)
+    except FileNotFoundError:
         return False
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError('本地运行时自检超时或暂不可用，已停止自动修复，请稍后重试。') from exc
+    if result.returncode in (126, 127):
+        return False
+    if result.returncode:
+        raise RuntimeError(f'本地运行时自检返回 {result.returncode}，已保留现有环境，请检查日志后重试。')
+    facts = HERMES_HOME / 'installs' / offline_seed.install_id(VAR_DIR) / 'facts.json'
+    if facts.exists() or (INSTALL_DIR / 'pm/lock.json').is_file():
+        python = find_venv_python()
+        if python is None or not os.access(python, os.X_OK):
+            return False
+    return True
 
 
 def is_hermes_installed(env: dict[str, str] | None = None) -> bool:
@@ -474,100 +310,6 @@ def preseed_declined_packages(emit) -> None:
     emit("已预设无头 NAS 精简策略（跳过 Chromium 浏览器与桌面控制驱动）")
 
 
-def _safe_extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
-    """Extract tar archives safely without Python 3.12+ DeprecationWarning or path traversal."""
-    dest_resolved = dest.resolve()
-    for member in tf.getmembers():
-        member_path = (dest_resolved / member.name).resolve()
-        if member_path != dest_resolved and dest_resolved not in member_path.parents:
-            raise RuntimeError(f"拒绝解压越界归档条目: {member.name}")
-    if hasattr(tarfile, "tar_filter"):
-        tf.extractall(path=dest, filter="tar")
-    else:
-        tf.extractall(path=dest)
-
-
-_PRECOMPRESS_EXTS = frozenset({".js", ".mjs", ".css", ".svg", ".ttf", ".otf", ".json", ".wasm"})
-_PRECOMPRESS_MIN_BYTES = 1024
-_PRECOMPRESS_SUBDIRS = ("assets", "fonts", "fonts-terminal", "ds-assets")
-
-
-def precompress_webapp_dist(dist_dir: Path, emit) -> int:
-    """Create level-9 .gz sidecars for static assets & fonts under dist-webapp once per upgrade.
-
-    Served directly by _hermes_fnos_perf with zero runtime CPU cost on low-power ARM64 NAS devices.
-    """
-    created = 0
-    for sub in _PRECOMPRESS_SUBDIRS:
-        sub_dir = dist_dir / sub
-        if not sub_dir.is_dir():
-            continue
-        for root_str, _, filenames in os.walk(sub_dir, followlinks=False):
-            root_path = Path(root_str)
-            for name in filenames:
-                p = root_path / name
-                if p.is_symlink() or p.suffix.lower() not in _PRECOMPRESS_EXTS:
-                    continue
-                try:
-                    st = p.stat()
-                except OSError:
-                    continue
-                if st.st_size < _PRECOMPRESS_MIN_BYTES:
-                    continue
-                gz_path = p.with_name(p.name + ".gz")
-                try:
-                    if gz_path.is_file() and gz_path.stat().st_mtime >= st.st_mtime:
-                        continue
-                    raw = p.read_bytes()
-                    compressed = gzip.compress(raw, compresslevel=9)
-                    if len(compressed) >= int(len(raw) * 0.92):
-                        gz_path.unlink(missing_ok=True)
-                        continue
-                    tmp = p.with_name(p.name + ".gz.tmp")
-                    tmp.write_bytes(compressed)
-                    tmp.replace(gz_path)
-                    created += 1
-                except OSError:
-                    continue
-    if created:
-        emit(f"已预压缩 {created} 个静态前端与字体资源 (.gz L9)，Web 端加载将零 CPU 压缩直出")
-    return created
-
-
-def install_bundled_webapp_dist(emit, *, force: bool = False) -> bool:
-    """Unpack prebuilt platform-independent static dist-webapp into VAR_DIR/packaged-webapp
-    (served via HERMES_WEBAPP_DIST so neither boot nor `hermes update` runs 2 GB Vite on NAS)."""
-    if not WEBAPP_DIST_ARCHIVE.is_file():
-        existing = INSTALL_DIR / "apps" / "desktop" / "dist-webapp"
-        if (existing / "index.html").is_file():
-            patch_webapp_notranslate(existing)
-            return True
-        return False
-    st = WEBAPP_DIST_ARCHIVE.stat()
-    archive_sig = f"{st.st_size}:{int(st.st_mtime)}"
-    if (
-        not force
-        and (PACKAGED_WEBAPP_DIR / "index.html").is_file()
-        and PACKAGED_WEBAPP_STAMP.is_file()
-        and PACKAGED_WEBAPP_STAMP.read_text(encoding="utf-8", errors="replace").strip() == archive_sig
-    ):
-        patch_webapp_notranslate(PACKAGED_WEBAPP_DIR)
-        return True
-    dest_parent = PACKAGED_WEBAPP_DIR.parent
-    dest_parent.mkdir(parents=True, exist_ok=True)
-    if PACKAGED_WEBAPP_DIR.exists():
-        shutil.rmtree(PACKAGED_WEBAPP_DIR, ignore_errors=True)
-    emit("正在装配内置跨平台预编译 Webapp 静态前端（启用 HERMES_WEBAPP_DIST 免现场编译）...")
-    with tarfile.open(WEBAPP_DIST_ARCHIVE, "r:gz") as tf:
-        _safe_extract_tar(tf, dest_parent)
-    if (PACKAGED_WEBAPP_DIR / "index.html").is_file():
-        patch_webapp_notranslate(PACKAGED_WEBAPP_DIR)
-        PACKAGED_WEBAPP_STAMP.write_text(archive_sig + "\n", encoding="utf-8")
-        emit("预编译 Webapp 前端装配完成（已注入防浏览器自动翻译保护）！")
-        return True
-    return False
-
-
 def ensure_workspace_link(emit) -> None:
     share_paths = os.environ.get("TRIM_DATA_SHARE_PATHS", "")
     first_share = share_paths.split(":", 1)[0].strip() if share_paths else ""
@@ -577,13 +319,16 @@ def ensure_workspace_link(emit) -> None:
     try:
         share_dir.mkdir(parents=True, exist_ok=True)
         link = HERMES_HOME / "workspace"
-        if link.is_symlink():
-            if os.readlink(link) != str(share_dir):
-                link.unlink()
-                link.symlink_to(share_dir)
-        elif not link.exists():
-            link.symlink_to(share_dir)
-        emit(f"已挂载飞牛共享工作区: {share_dir}")
+        if link.exists() and not link.is_symlink() and not link.samefile(share_dir):
+            emit(f'工作区 {link} 已由本地文件或目录占用，未挂载共享目录。请备份并移走原路径后重启。')
+            return
+        if not link.exists() or not link.samefile(share_dir):
+            with tempfile.TemporaryDirectory(dir=HERMES_HOME) as tmp:
+                staged = Path(tmp) / 'workspace'
+                staged.symlink_to(share_dir.resolve())
+                staged.replace(link)
+        if link.samefile(share_dir):
+            emit(f"已挂载飞牛共享工作区: {share_dir}")
     except OSError as exc:
         emit(f"提示：共享工作区挂载跳过 ({exc})")
 
@@ -635,108 +380,20 @@ def run_logged_cmd(
 
 
 def patch_webapp_config(env: dict[str, str], settings: dict[str, str], emit) -> None:
-    """Configure webapp.enabled/host/port and first-boot fnOS defaults (Simplified Chinese + low-RAM) safely.
-
-    Never overwrites user's explicit display.language, plugins.disabled, or curator.enabled choices.
-    """
-    port = int(settings["HERMES_PORT"])
-    apply_first_boot_defaults = not DEFAULTS_APPLIED_FILE.is_file()
-    disabled_list_repr = repr(LOWMEM_DEFAULT_DISABLED_PLUGINS)
-    py_script = (
-        "from hermes_cli.config import load_config, read_raw_config, save_config\n"
-        "raw = read_raw_config()\n"
-        "if not isinstance(raw, dict):\n"
-        "    raw = {}\n"
-        "cfg = load_config()\n"
-        "webapp = cfg.get('webapp')\n"
-        "if not isinstance(webapp, dict):\n"
-        "    webapp = {}\n"
-        "webapp['enabled'] = True\n"
-        "webapp['host'] = '0.0.0.0'\n"
-        f"webapp['port'] = {port}\n"
-        "cfg['webapp'] = webapp\n"
-        "preserve = set()\n"
-        "raw_display = raw.get('display') if isinstance(raw.get('display'), dict) else {}\n"
-        "if not raw_display.get('language'):\n"
-        "    display = cfg.get('display') if isinstance(cfg.get('display'), dict) else {}\n"
-        "    display['language'] = 'zh'\n"
-        "    cfg['display'] = display\n"
-        "    preserve.add(('display', 'language'))\n"
-        f"if {apply_first_boot_defaults!r}:\n"
-        "    raw_plugins = raw.get('plugins') if isinstance(raw.get('plugins'), dict) else {}\n"
-        "    if 'disabled' not in raw_plugins:\n"
-        "        plugins = cfg.get('plugins') if isinstance(cfg.get('plugins'), dict) else {}\n"
-        f"        plugins['disabled'] = list({disabled_list_repr})\n"
-        "        cfg['plugins'] = plugins\n"
-        "        preserve.add(('plugins', 'disabled'))\n"
-        "    raw_curator = raw.get('curator') if isinstance(raw.get('curator'), dict) else {}\n"
-        "    if 'enabled' not in raw_curator:\n"
-        "        curator = cfg.get('curator') if isinstance(cfg.get('curator'), dict) else {}\n"
-        "        curator['enabled'] = False\n"
-        "        cfg['curator'] = curator\n"
-        "        preserve.add(('curator', 'enabled'))\n"
-        "save_config(cfg, preserve_keys=preserve or None)\n"
-        "print('webapp config updated:', webapp['host'], webapp['port'], 'lang=', (cfg.get('display') or {}).get('language'))\n"
-    )
-    venv_py: Path | None = None
-    install_id = hashlib.sha256(str(INSTALL_DIR.resolve()).encode("utf-8")).hexdigest()[:16]
-    facts = HERMES_HOME / "installs" / install_id / "facts.json"
-    if facts.is_file():
-        try:
-            facts_data = json.loads(facts.read_text(encoding="utf-8"))
-            env_dir = facts_data.get("packages", {}).get("venv", {}).get("environment")
-            if env_dir:
-                cand = Path(env_dir) / "bin" / "python"
-                if cand.is_file():
-                    venv_py = cand
-        except (OSError, ValueError):
-            pass
-    if venv_py is None:
-        for cand in (INSTALL_DIR / ".venv" / "bin" / "python", INSTALL_DIR / ".hermes" / "venv" / "bin" / "python"):
-            if cand.is_file():
-                venv_py = cand
-                break
-    if venv_py is not None:
-        rc = run_logged_cmd([str(venv_py), "-c", py_script], env, emit, cwd=INSTALL_DIR)
-        if rc == 0:
-            if apply_first_boot_defaults:
-                try:
-                    DEFAULTS_APPLIED_FILE.write_text("1\n", encoding="utf-8")
-                except OSError:
-                    pass
-                emit("已应用首次 NAS 极简默认项：界面简体中文 (zh)、按需禁用 4 个未配置默认插件与后台技能整理（可在 Web 随时开启）")
-            return
-    cfg_path = HERMES_HOME / "config.yaml"
-    HERMES_HOME.mkdir(parents=True, exist_ok=True)
-    text = cfg_path.read_text(encoding="utf-8", errors="replace") if cfg_path.is_file() else ""
-    lines = text.splitlines()
-    out: list[str] = []
-    skip_webapp = False
-    for line in lines:
-        if not line.startswith(" ") and not line.startswith("\t") and line.strip().startswith("webapp:"):
-            skip_webapp = True
-            continue
-        if skip_webapp:
-            if line.strip() == "" or line.startswith(" ") or line.startswith("\t"):
-                continue
-            skip_webapp = False
-        out.append(line)
-    out.extend([
-        "",
-        "webapp:",
-        "  enabled: true",
-        "  host: 0.0.0.0",
-        f"  port: {port}",
-        "",
-    ])
-    if "display:" not in text:
-        out.extend([
-            "display:",
-            "  language: zh",
-            "",
-        ])
-    cfg_path.write_text("\n".join(out), encoding="utf-8")
-    emit(f"已写入 Webapp 监听配置: 0.0.0.0:{port}")
+    port = settings['HERMES_PORT']
+    first = not DEFAULTS_APPLIED_FILE.is_file()
+    python = find_venv_python()
+    if python is None:
+        HERMES_HOME.mkdir(parents=True, exist_ok=True)
+        webapp_config.initialize_basic(HERMES_HOME / 'config.yaml', int(port))
+        return
+    rc = run_logged_cmd([str(python), str(SERVER_DIR / 'webapp_config.py'), port, '1' if first else '0'],
+                        env, emit, cwd=INSTALL_DIR)
+    if rc:
+        raise RuntimeError(f'Webapp 配置同步失败 (exit {rc})，已停止写入，请检查 config.yaml。')
+    if first:
+        DEFAULTS_APPLIED_FILE.write_text('1\n', encoding='utf-8')
+        emit('已应用首次 NAS 默认项，保留已有语言、插件与技能整理设置。')
 
 
 def apply_pending_password(env: dict[str, str], settings: dict[str, str], emit) -> None:
@@ -770,147 +427,23 @@ def has_configured_auth() -> bool:
     return "password_hash:" in cfg_path.read_text(encoding="utf-8", errors="replace")
 
 
-def relocate_seed_paths(old_prefix: str, new_prefix: str, emit, old_install_id: str = "") -> None:
-    """Rewrite absolute build-time prefix & pm install_id in extracted wrappers, symlinks, and metadata."""
-    new_prefix = str(Path(new_prefix).resolve())
-    new_install_id = hashlib.sha256(str(INSTALL_DIR.resolve()).encode("utf-8")).hexdigest()[:16]
-    if not old_prefix or (old_prefix == new_prefix and (not old_install_id or old_install_id == new_install_id)):
-        return
-    emit(f"正在适配本机安装路径 ({new_prefix}, install_id={new_install_id})...")
-
-    installs_root = HERMES_HOME / "installs"
-    if old_install_id and old_install_id != new_install_id and (installs_root / old_install_id).is_dir():
-        dst_install = installs_root / new_install_id
-        if dst_install.exists():
-            shutil.rmtree(dst_install)
-        (installs_root / old_install_id).rename(dst_install)
-
-    replacements: list[tuple[str, str]] = [(old_prefix, new_prefix)]
-    if old_install_id and old_install_id != new_install_id:
-        replacements.append((old_install_id, new_install_id))
-    byte_repls = [(a.encode("utf-8"), b.encode("utf-8")) for a, b in replacements]
-
-    roots = [
-        HERMES_HOME / "installs",
-        INSTALL_DIR / ".hermes",
-        INSTALL_DIR / ".venv",
-        HOME_DIR / ".local" / "bin",
-    ]
-    patched_files = 0
-    patched_links = 0
-
-    def rewrite_str(val: str) -> str:
-        out = val
-        for a, b in replacements:
-            out = out.replace(a, b)
-        return out
-
-    for root in roots:
-        if not root.exists():
-            continue
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            dp = Path(dirpath)
-            for name in list(dirnames):
-                p = dp / name
-                if p.is_symlink():
-                    target = os.readlink(p)
-                    new_target = rewrite_str(target)
-                    if new_target != target:
-                        p.unlink()
-                        p.symlink_to(new_target)
-                        patched_links += 1
-                    dirnames.remove(name)
-            for name in filenames:
-                p = dp / name
-                if p.is_symlink():
-                    target = os.readlink(p)
-                    new_target = rewrite_str(target)
-                    if new_target != target:
-                        p.unlink()
-                        p.symlink_to(new_target)
-                        patched_links += 1
-                    continue
-                try:
-                    st = p.stat()
-                    if st.st_size == 0 or st.st_size > 2 * 1024 * 1024:
-                        continue
-                    raw = p.read_bytes()
-                    if b"\x00" in raw:
-                        continue
-                    updated = raw
-                    for old_b, new_b in byte_repls:
-                        if old_b in updated:
-                            updated = updated.replace(old_b, new_b)
-                    if updated != raw:
-                        p.write_bytes(updated)
-                        os.chmod(p, st.st_mode)
-                        patched_files += 1
-                except OSError:
-                    continue
-
-    for rel_file in (
-        INSTALL_DIR / ".hermes-bootstrap-complete",
-        INSTALL_DIR / "install-stamp.json",
-    ):
-        if rel_file.is_file() and not rel_file.is_symlink():
-            try:
-                raw = rel_file.read_bytes()
-                updated = raw
-                for old_b, new_b in byte_repls:
-                    updated = updated.replace(old_b, new_b)
-                if updated != raw:
-                    rel_file.write_bytes(updated)
-                    patched_files += 1
-            except OSError:
-                pass
-
-    emit(f"路径适配完成（已修正 {patched_files} 个文件、{patched_links} 个符号链接）")
-
-
 def extract_full_seed(env: dict[str, str], settings: dict[str, str], state: PortalState) -> None:
     archive = find_full_seed_archive()
-    if archive is None:
-        raise RuntimeError("未找到离线种子归档文件")
-    state.set_step(0, f"正在解压离线预装包 ({archive.name})，无需联网...")
-    if archive.name.endswith(".xz") and shutil.which("tar", path=env["PATH"]) and shutil.which("xz", path=env["PATH"]):
-        rc_ext = run_logged_cmd(["tar", "-xJf", str(archive), "-C", str(VAR_DIR)], env, state.emit)
-        if rc_ext != 0:
-            raise RuntimeError(f"解压离线种子失败 (tar exit {rc_ext})")
-    else:
-        mode = "r:xz" if archive.name.endswith(".xz") else "r:gz"
-        with tarfile.open(archive, mode) as tf:
-            _safe_extract_tar(tf, VAR_DIR)
-    state.set_step(1, "正在适配本机数据目录与虚拟环境路径...")
-    meta_file = VAR_DIR / ".seed-meta.json"
-    if meta_file.is_file():
-        meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        relocate_seed_paths(
-            meta.get("build_var_dir", ""),
-            str(VAR_DIR),
-            state.emit,
-            old_install_id=meta.get("build_install_id", ""),
-        )
-    state.set_step(2, "正在准备数据目录与默认配置文件...")
-    for sub in ("cron", "sessions", "logs", "pairing", "hooks", "image_cache", "audio_cache", "memories", "skills"):
-        (HERMES_HOME / sub).mkdir(parents=True, exist_ok=True)
-    env_file = HERMES_HOME / ".env"
-    if not env_file.is_file():
-        example = INSTALL_DIR / ".env.example"
-        if example.is_file():
-            shutil.copy2(example, env_file)
-        else:
-            env_file.touch()
-        os.chmod(env_file, 0o600)
-    cfg_file = HERMES_HOME / "config.yaml"
-    if not cfg_file.is_file():
-        example_cfg = INSTALL_DIR / "cli-config.yaml.example"
-        if example_cfg.is_file():
-            shutil.copy2(example_cfg, cfg_file)
-    state.set_step(3, "正在校验 Hermes 运行时与预编译 Webapp...")
-    rc = run_logged_cmd([str(hermes_bin()), "--version"], env, state.emit, cwd=INSTALL_DIR)
-    if rc != 0:
-        raise RuntimeError(f"离线预装环境自检失败 (exit {rc})，可点击重试或检查日志")
-    state.emit("离线预装环境部署并自检通过！")
+    if not archive:
+        raise RuntimeError('未找到离线种子归档文件')
+
+    def extract(command):
+        rc = run_logged_cmd(command, env, state.emit)
+        if rc:
+            raise RuntimeError(f'解压离线种子失败 (tar exit {rc})')
+
+    def validate():
+        webapp_dist.source_hash.cache_clear()
+        if not is_hermes_cli_installed(env) or not webapp_dist_ready():
+            raise RuntimeError('离线运行时或 Webapp 本地自检失败，请检查安装包。')
+
+    offline_seed.deploy(archive, VAR_DIR, state, extract, validate)
+    offline_seed.initialize_home(HERMES_HOME, INSTALL_DIR)
 
 
 def preserve_stale_install(emit) -> None:
@@ -933,15 +466,9 @@ def preserve_stale_install(emit) -> None:
 
 
 def run_online_bootstrap(env: dict[str, str], settings: dict[str, str], state: PortalState) -> None:
-    # Fast resume: if hermes CLI genuinely runs and only dist-webapp was missing,
-    # unpack our bundled static dist-webapp immediately without re-running install.sh!
-    if is_hermes_cli_installed(env) and not webapp_dist_ready() and WEBAPP_DIST_ARCHIVE.is_file():
-        state.set_step(3, "检测到核心环境已就绪，直接装配内置预编译 Webapp 前端...")
-        if install_bundled_webapp_dist(state.emit):
-            return
-
-    if hermes_bin().is_file() and not is_hermes_cli_installed(env):
-        state.emit("检测到残留的损坏/半截运行环境（启动器自检未通过），将自动执行官方修复引导...")
+    if is_hermes_cli_installed(env):
+        state.set_step(3, '核心环境已就绪，仅修复 Webapp 前端…')
+        return
 
     if not shutil.which("git", path=env["PATH"]):
         raise RuntimeError("宿主机未检测到 git 命令，无法拉取上游仓库。请安装 git 或改用 Full 全量离线预装 .fpk。")
@@ -962,7 +489,6 @@ def run_online_bootstrap(env: dict[str, str], settings: dict[str, str], state: P
             state.set_step(2, "正在同步内置 Skills、默认插件与启动命令...")
 
     install_env = dict(env)
-    mirror = settings.get("HERMES_MIRROR", "direct")
     pypi_index = resolve_pypi_index(settings)
     if pypi_index:
         install_env["UV_INDEX_URL"] = pypi_index
@@ -996,13 +522,8 @@ def run_online_bootstrap(env: dict[str, str], settings: dict[str, str], state: P
     if rc != 0:
         raise RuntimeError(f"官方引导安装失败 (exit {rc})。如为国内网络问题，请选择可信下载镜像或填写 HTTP 代理后重试。")
 
-    state.set_step(3, "正在装配 Hermes Desktop Webapp 前端与安全鉴权...")
-    if not webapp_dist_ready():
-        if not install_bundled_webapp_dist(state.emit):
-            state.emit("未附带预编译静态前端，回退为本机编译 Webapp...")
-            rc = run_logged_cmd([str(hermes_bin()), "webapp", "--build-only"], env, state.emit, cwd=INSTALL_DIR)
-            if rc != 0:
-                raise RuntimeError(f"Webapp 前端构建失败 (exit {rc})")
+    webapp_dist.source_hash.cache_clear()
+    state.set_step(3, '正在核对 Webapp 前端与上游版本…')
 
 
 def resolve_pypi_index(settings: dict[str, str]) -> str:
@@ -1022,30 +543,20 @@ def resolve_pypi_index(settings: dict[str, str]) -> str:
 
 def run_upstream_update(env: dict[str, str], settings: dict[str, str], state: PortalState) -> None:
     channel = settings.get("HERMES_CHANNEL", "stable")
-    state.set_step(1, f"正在执行官方 hermes update 原地更新（通道: {channel}，保留全部数据与记忆）...")
-    rc = run_logged_cmd(
-        [
-            str(hermes_bin()),
-            "update",
-            "--yes",
-            "--channel",
-            channel,
-            "--no-gateway-restart",
-        ],
-        env,
-        state.emit,
-        cwd=INSTALL_DIR,
-    )
-    if rc != 0:
-        raise RuntimeError(f"hermes update 执行失败 (exit {rc})，旧版本数据未受损，可重试或跳过更新直接启动。")
-    state.set_step(3, "正在同步预编译 Webapp 前端与安全鉴权...")
-    if not install_bundled_webapp_dist(state.emit):
-        if not webapp_dist_ready():
-            rc2 = run_logged_cmd([str(hermes_bin()), "webapp", "--build-only"], env, state.emit, cwd=INSTALL_DIR)
-            if rc2 != 0:
-                raise RuntimeError(f"更新后重建 Webapp 前端失败 (exit {rc2})")
+    state.set_step(1, f'正在执行官方 hermes update 原地更新（通道 {channel}）…')
+    update_env = dict(env)
+    update_env.pop('HERMES_WEBAPP_DIST', None)
+    try:
+        rc = run_logged_cmd([str(hermes_bin()), 'update', '--yes', '--channel', channel, '--no-gateway-restart'],
+                            update_env, state.emit, cwd=INSTALL_DIR)
+    finally:
+        webapp_dist.source_hash.cache_clear()
+    if rc:
+        raise RuntimeError(f'hermes update 执行失败 (exit {rc})，请检查日志后重试。')
+    state.set_step(3, '正在核对更新后的 Webapp 前端…')
+    ensure_renderer(env, state.emit)
     TRIGGER_UPDATE_FILE.unlink(missing_ok=True)
-    state.emit("官方 hermes update 原地更新完成！")
+    state.emit('官方 hermes update 原地更新完成！')
 
 
 def find_venv_python() -> Path | None:
@@ -1059,7 +570,7 @@ def find_venv_python() -> Path | None:
                 cand = Path(env_dir) / "bin" / "python"
                 if cand.is_file():
                     return cand
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError, TypeError):
             pass
     for cand in (INSTALL_DIR / ".venv" / "bin" / "python", INSTALL_DIR / ".hermes" / "venv" / "bin" / "python"):
         if cand.is_file():
@@ -1081,6 +592,9 @@ def install_venv_hooks(emit) -> None:
                 ("_hermes_fnos_native", SERVER_DIR / "portal_native.py", None),
                 ("_hermes_fnos_lowmem", LOWMEM_PYTHONPATH / "sitecustomize.py", ""),
                 ("_hermes_fnos_theme", SERVER_DIR / "portal_theme.py", "; _hermes_fnos_theme.install_gateway_theme()"),
+                ("_hermes_fnos_perf_http", SERVER_DIR / "portal_perf_http.py", None),
+                ("_hermes_fnos_perf_models", SERVER_DIR / "portal_perf_models.py", None),
+                ("_hermes_fnos_perf_hooks", SERVER_DIR / "portal_perf_hooks.py", None),
                 ("_hermes_fnos_perf", SERVER_DIR / "portal_perf.py", "; _hermes_fnos_perf.install_gateway_perf()"),
             )
             for name, source, call in hooks:
@@ -1097,11 +611,8 @@ def install_venv_hooks(emit) -> None:
 
 
 def finalize_configuration(env: dict[str, str], settings: dict[str, str], emit) -> None:
-    install_bundled_webapp_dist(emit)
-    active_dist = resolve_active_webapp_dist()
-    if active_dist is not None:
-        env["HERMES_WEBAPP_DIST"] = str(active_dist)
-        precompress_webapp_dist(active_dist, emit)
+    active_dist = ensure_renderer(env, emit)
+    precompress_webapp_dist(active_dist, emit)
     ensure_workspace_link(emit)
     install_venv_hooks(emit)
     patch_webapp_config(env, settings, emit)
@@ -1149,6 +660,7 @@ class PortalState:
         self.ready_to_handoff = threading.Event()
         self.retry_event = threading.Event()
         self.skip_update = False
+        self.can_skip_update = False
 
     def emit(self, line: str) -> None:
         clean = strip_ansi(line)
@@ -1166,7 +678,14 @@ class PortalState:
 
     def set_error(self, err: str) -> None:
         clean_error = portal_auth.redact_url_credentials(strip_ansi(err))
+        can_skip = False
+        if self.mode == 'update':
+            try:
+                can_skip = is_hermes_installed()
+            except RuntimeError:
+                pass
         with self.lock:
+            self.can_skip_update = can_skip
             self.status = "error"
             self.error = clean_error
         self.emit(f"✗ {clean_error}")
@@ -1196,7 +715,7 @@ class PortalState:
                 "has_custom_pypi_index": settings.get("HERMES_MIRROR") == "custom" and bool(settings.get("HERMES_PYPI_INDEX", "")),
                 "channel": settings["HERMES_CHANNEL"],
                 "port": settings["HERMES_PORT"],
-                "can_skip_update": self.mode == "update" and self.status == "error" and is_hermes_installed(),
+                "can_skip_update": self.status == "error" and self.can_skip_update,
                 "has_seed": find_full_seed_archive() is not None,
             }
 
@@ -1346,8 +865,11 @@ def make_portal_handler(state: PortalState):
                 self._send_json(200, {"ok": True})
                 return
             if parsed.path == "/api/skip-update":
-                TRIGGER_UPDATE_FILE.unlink(missing_ok=True)
                 with state.lock:
+                    if not state.can_skip_update or state.status != 'error':
+                        self._send_json(409, {'error': '当前环境无法跳过更新'})
+                        return
+                    TRIGGER_UPDATE_FILE.unlink(missing_ok=True)
                     state.skip_update = True
                     state.status = "running"
                     state.error = ""
@@ -1375,17 +897,21 @@ def run_portal_task(mode: str, port: int) -> bool:
     def worker() -> None:
         while not _SHUTDOWN.is_set():
             settings = current_settings()
-            env = build_subprocess_env(settings)
             try:
+                env = build_subprocess_env(settings, renderer=False)
                 if mode == "seed":
-                    extract_full_seed(env, settings, state)
+                    if not is_hermes_cli_installed(env):
+                        extract_full_seed(env, settings, state)
+                    else:
+                        offline_seed.initialize_home(HERMES_HOME, INSTALL_DIR)
                 elif mode == "bootstrap":
                     run_online_bootstrap(env, settings, state)
                 elif mode == "update":
-                    if not state.skip_update:
+                    if not state.skip_update and TRIGGER_UPDATE_FILE.is_file():
                         run_upstream_update(env, settings, state)
                 state.set_step(3, "正在写入 Webapp 端口、登录鉴权与共享工作区配置...")
                 finalize_configuration(env, settings, state.emit)
+                write_gateway_runtime_env(env, settings)
                 state.set_handing_off()
                 return
             except Exception as exc:
@@ -1438,220 +964,57 @@ def handle_signal(signum: int, _frame) -> None:
                     pass
 
 
-def wait_for_update_lock_clear(max_wait_sec: int = 180) -> None:
-    """If an in-app `hermes update` is holding the git update lock, wait briefly before respawning."""
-    lock_candidates = (
-        INSTALL_DIR / ".git" / "hermes-update.lock",
-        INSTALL_DIR / ".hermes-update.lock",
-    )
-    deadline = time.time() + max_wait_sec
-    while not _SHUTDOWN.is_set() and time.time() < deadline:
-        busy = False
-        for lp in lock_candidates:
-            if not lp.is_file():
-                continue
+def wait_for_update_lock_clear() -> None:
+    import fcntl
+    while not _SHUTDOWN.is_set():
+        for name in ('.git/hermes-update.lock', '.hermes-update.lock'):
             try:
-                import fcntl
-                with lp.open("a+b") as fh:
-                    try:
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                    except BlockingIOError:
-                        busy = True
-            except OSError:
-                pass
-        if not busy:
+                with (INSTALL_DIR / name).open('rb') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except FileNotFoundError:
+                continue
+            except BlockingIOError:
+                _SHUTDOWN.wait(2)
+                break
+        else:
             return
-        time.sleep(1.5)
 
 
 def write_gateway_runtime_env(env: dict[str, str], settings: dict[str, str]) -> None:
-    """Persist resolved subprocess environment for lightweight watchdog.sh (~2 MB RSS)."""
-    export_keys = (
-        "PATH",
-        "HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CACHE_HOME",
-        "TMPDIR",
-        "HERMES_APP_DIR",
-        "HERMES_HOME",
-        "HERMES_RUNTIME_DIR",
-        "HERMES_WEBAPP_DIST",
-        "HERMES_FNOS_LOWMEM",
-        "HERMES_FNOS_WEB_PERF",
-        "HERMES_FNOS_WS_DEFLATE",
-        "HERMES_FNOS_KEEPALIVE_S",
-        "HERMES_FNOS_BROWSER_SCAN",
-        "HERMES_FNOS_UVLOOP",
-        "HERMES_FNOS_STATUS_CACHE_TTL",
-        "HERMES_FNOS_BOOT_CACHE_TTL",
-        "HERMES_FNOS_MODEL_CACHE_TTL",
-        "HERMES_FNOS_MODEL_PROBE_BUDGET_S",
-        "HERMES_FNOS_MODELS_DEV_IDLE_SEC",
-        "HERMES_FNOS_KEEP_OPENAPI",
-        "HERMES_FNOS_STATIC_MEM_MB",
-        "UV_INDEX_URL",
-        "PIP_INDEX_URL",
-        "UV_NO_CONFIG",
-        "PIP_CONFIG_FILE",
-        "UV_CACHE_DIR",
-        "UV_PYTHON_INSTALL_DIR",
-        "UV_CONCURRENT_DOWNLOADS",
-        "UV_CONCURRENT_INSTALLS",
-        "PYTHONUTF8",
-        "PYTHONUNBUFFERED",
-        "PYTHONPATH",
-        "CI",
-        "MALLOC_ARENA_MAX",
-        "MALLOC_MMAP_THRESHOLD_",
-        "MALLOC_TRIM_THRESHOLD_",
-        "NODE_OPTIONS",
-        "LD_LIBRARY_PATH",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "NO_PROXY",
-        "no_proxy",
-    )
-    unset_keys = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "UV_INDEX_URL", "PIP_INDEX_URL", "UV_NO_CONFIG", "PIP_CONFIG_FILE")
-    lines = [
-        f"export HERMES_PORT={shlex.quote(settings['HERMES_PORT'])}",
-        f"export HERMES_BIN={shlex.quote(str(hermes_bin()))}",
-    ]
-    for k in export_keys:
-        if k in env and env[k] != "":
-            lines.append(f"export {k}={shlex.quote(env[k])}")
-        elif k in unset_keys:
-            lines.append(f"unset {k}")
-    RUNTIME_ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = RUNTIME_ENV_FILE.with_suffix(".tmp")
-    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(RUNTIME_ENV_FILE)
-
-
-def prepare_gateway() -> None:
-    settings = current_settings()
-    env = build_subprocess_env(settings)
-    finalize_configuration(env, settings, log_line)
-    write_gateway_runtime_env(env, settings)
-
-
-def exec_lightweight_watchdog() -> bool:
-    """Replace this ~20 MB Python supervisor in-place with ~2 MB bash watchdog (keeps same PID)."""
-    bash_bin = shutil.which("bash") or ("/bin/bash" if os.path.exists("/bin/bash") else "")
-    if not bash_bin or not WATCHDOG_SCRIPT.is_file():
-        return False
-    prepare_gateway()
-    log_line("配置与自检完成，移交至轻量 Shell 守护进程（释放 Python 引导器常驻内存）...")
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os.execv(bash_bin, [bash_bin, str(WATCHDOG_SCRIPT)])
-    return True
-
-
-def run_gateway_forever() -> int:
-    backoff = 2
-    while not _SHUTDOWN.is_set():
-        settings = current_settings()
-        env = build_subprocess_env(settings)
-        finalize_configuration(env, settings, log_line)
-        log_line(
-            f"启动 Hermes Agent 官方 Gateway + Webapp (0.0.0.0:{settings['HERMES_PORT']}, "
-            f"MALLOC_ARENA_MAX={env.get('MALLOC_ARENA_MAX')}, HERMES_WEBAPP_DIST={env.get('HERMES_WEBAPP_DIST', '<default>')})..."
-        )
-        started_at = time.time()
-        proc = subprocess.Popen(
-            [str(hermes_bin()), "gateway", "run", "--replace"],
-            cwd=str(INSTALL_DIR),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        with _CHILD_LOCK:
-            global _CHILD_PROC
-            _CHILD_PROC = proc
-        rc: int | None = None
-        try:
-            while not _SHUTDOWN.is_set():
-                rc = proc.poll()
-                if rc is not None:
-                    break
-                time.sleep(0.5)
-            if _SHUTDOWN.is_set() and proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except OSError:
-                    proc.terminate()
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except OSError:
-                        proc.kill()
-                    proc.wait(timeout=5)
-                return 0
-        finally:
-            with _CHILD_LOCK:
-                if _CHILD_PROC is proc:
-                    _CHILD_PROC = None
-
-        if _SHUTDOWN.is_set():
-            return 0
-        # EX_CONFIG (78) means fatal auth/config refusal — do not spin forever.
-        if rc == 78:
-            log_line("Hermes Gateway 因配置或鉴权拒绝退出 (exit 78)，停止自动拉起。")
-            return 78
-        uptime = time.time() - started_at
-        if uptime > 60:
-            backoff = 2
-        log_line(f"Hermes Gateway 已退出 (exit {rc}，运行 {int(uptime)}s)，等待更新锁释放并在 {backoff}s 后自动拉起...")
-        wait_for_update_lock_clear()
-        for _ in range(backoff * 2):
-            if _SHUTDOWN.is_set():
-                return 0
-            time.sleep(0.5)
-        backoff = min(backoff * 2, 60)
-    return 0
+    gateway_env.publish(env, settings, hermes_bin(), RUNTIME_ENV_FILE)
 
 
 def main() -> int:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
-
-    if "--sync-only" in sys.argv[1:]:
-        prepare_gateway()
-        return 0
-
-    settings = current_settings()
-    port = int(settings["HERMES_PORT"])
-
-    if not is_hermes_installed():
-        mode = "seed" if find_full_seed_archive() is not None else "bootstrap"
-        ok = run_portal_task(mode, port)
-        if not ok:
-            return 0 if _SHUTDOWN.is_set() else 1
-    elif TRIGGER_UPDATE_FILE.is_file():
-        ok = run_portal_task("update", port)
-        if not ok:
-            return 0 if _SHUTDOWN.is_set() else 1
-
+    signal.signal(signal.SIGHUP, handle_signal)
+    wait_for_update_lock_clear()
     if _SHUTDOWN.is_set():
         return 0
-    if "--prepare" in sys.argv[1:]:
-        # The native launcher owns the PID and starts the child only after this
-        # one-shot installer has published a complete environment.
-        prepare_gateway()
+    settings = current_settings()
+    env = build_subprocess_env(settings, renderer=False)
+    mode = None
+    if not is_hermes_cli_installed(env):
+        mode = 'seed' if find_full_seed_archive() else 'bootstrap'
+    elif TRIGGER_UPDATE_FILE.is_file():
+        mode = 'update'
+    elif not webapp_dist_ready():
+        mode = 'bootstrap'
+    if mode:
+        if not run_portal_task(mode, int(settings['HERMES_PORT'])):
+            return 0 if _SHUTDOWN.is_set() else 1
+    else:
+        finalize_configuration(env, settings, log_line)
+        write_gateway_runtime_env(env, settings)
+    if _SHUTDOWN.is_set() or {'--prepare', '--sync-only'}.intersection(sys.argv[1:]):
         return 0
-    if exec_lightweight_watchdog():
-        return 0
-    return run_gateway_forever()
+    log_line('配置与自检完成，移交至轻量 Shell 守护进程…')
+    os.execv('/bin/bash', ['bash', str(WATCHDOG_SCRIPT)])
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError) as exc:
+        log_line(portal_auth.redact_url_credentials(str(exc)))
+        sys.exit(78)

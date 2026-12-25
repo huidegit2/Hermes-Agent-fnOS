@@ -296,8 +296,8 @@ jobs:
 
           | 文件 | 形态 | 架构 | 适用场景 |
           |---|---|---|---|
-          | \`com.hermes.agent-slim-x86_64.fpk\` | 轻量引导版 (~35 MB) | x86_64 | 推荐常规联网 NAS，内置 \`uv\` 与跨平台预编译静态 Webapp，免 NAS 现场编译 |
-          | \`com.hermes.agent-slim-arm64.fpk\` | 轻量引导版 (~34 MB) | ARM64 (RK3566/RK3588 等) | 专为 ARM64 飞牛优化，4 GB 内存防 OOM 调优 + 免现场 Vite 编译 |
+          | \`com.hermes.agent-slim-x86_64.fpk\` | 轻量引导版 (~35 MB) | x86_64 | 推荐常规联网 NAS，内置 \`uv\` 与跨平台预编译静态 Webapp，源码匹配时免现场编译 |
+          | \`com.hermes.agent-slim-arm64.fpk\` | 轻量引导版 (~34 MB) | ARM64 (RK3566/RK3588 等) | 专为 ARM64 飞牛优化，低内存调优，源码匹配时免现场编译 |
           | \`com.hermes.agent-full-x86_64.fpk\` | 全量离线预装版 (~790 MB) | x86_64 | 内网/离线环境免下载依赖，解压即用，联网后同样支持 \`hermes update\` |
 
           ### 校验值 (SHA-256)
@@ -312,9 +312,21 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.build-full-and-frontend.outputs.version }}
           OVERWRITE: ${{ inputs.overwrite }}
+          BUILD_REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
           TAG="v${VERSION}"
+          # A scheduled retry builds a pinned commit. Never recreate a deleted tag
+          # from main or attach those artifacts to a tag moved during the build.
+          CREATE_ARGS=()
+          if [ -n "$BUILD_REF" ] || [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            git fetch --no-tags origin "refs/tags/$TAG"
+            if [ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$(git rev-parse HEAD)" ]; then
+              echo "Remote tag $TAG no longer matches the build commit." >&2
+              exit 1
+            fi
+            CREATE_ARGS+=(--verify-tag)
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             if [ "$OVERWRITE" = "true" ]; then
               echo "Release $TAG exists and overwrite=true; replacing assets and updating notes."
@@ -327,7 +339,7 @@ jobs:
               exit 1
             fi
           else
-            gh release create "$TAG" release-assets/* \
+            gh release create "$TAG" release-assets/* "${CREATE_ARGS[@]}" \
               --title "Hermes Agent fnOS ${TAG}" \
               --notes-file RELEASE_NOTES.md
           fi

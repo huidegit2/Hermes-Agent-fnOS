@@ -3,17 +3,16 @@
 ### Config callback: update port/username/password/proxy/channel and optional one-shot upstream update.
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-APP_DIR="${TRIM_APPDEST:-$(cd "$(dirname "$0")/.." && pwd)/app}"
+PKG_DIR="$(cd "$(dirname "$0")/.." && pwd)" || exit 1
+APP_DIR="${TRIM_APPDEST:-$PKG_DIR/app}"
 VAR_DIR="${TRIM_PKGVAR:-/tmp/hermes-agent-fnos}"
-
-mkdir -p "$VAR_DIR" 2>/dev/null || true
 
 fail_cfg() {
     local msg="$1"
+    echo "$msg" >&2
     if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
         echo "$msg" > "$TRIM_TEMP_LOGFILE" 2>/dev/null || true
     fi
-    echo "$msg" >&2
     exit 1
 }
 
@@ -35,7 +34,6 @@ PROXY="${PROXY%"${PROXY##*[![:space:]]}"}"
 CHANNEL="${hermes_channel:-stable}"
 MIRROR="${hermes_mirror:-direct}"
 PYPI_INDEX="${hermes_pypi_index:-}"
-TRIGGER_UPDATE="${hermes_trigger_update:-false}"
 case "$MIRROR" in
     direct) PYPI_INDEX="" ;;
     huawei) PYPI_INDEX="https://repo.huaweicloud.com/repository/pypi/simple/" ;;
@@ -73,43 +71,11 @@ if [ "$CHANNEL" != "stable" ] && [ "$CHANNEL" != "main" ]; then
     CHANNEL="stable"
 fi
 
+mkdir -p "$VAR_DIR" || fail_cfg "无法创建应用数据目录"
+
+WRITER="$APP_DIR/server/callbacks.py"
+[ -f "$WRITER" ] || WRITER="$PKG_DIR/app/server/callbacks.py"
 umask 077
-python3 - "$VAR_DIR/fnos.env" "$PORT" "$USERNAME" "$PROXY" "$CHANNEL" "$MIRROR" "$PYPI_INDEX" <<'PY'
-import os, shlex, sys
-path, port, user, proxy, channel, mirror, pypi = sys.argv[1:8]
-lines = [
-    f"HERMES_CHANNEL={shlex.quote(channel)}",
-    f"HERMES_MIRROR={shlex.quote(mirror)}",
-    f"HERMES_PYPI_INDEX={shlex.quote(pypi.strip())}",
-    f"HERMES_PORT={shlex.quote(port)}",
-    f"HERMES_PROXY={shlex.quote(proxy.strip())}",
-    f"HERMES_USERNAME={shlex.quote(user.strip())}",
-]
-tmp = f"{path}.tmp.{os.getpid()}"
-with open(tmp, "w", encoding="utf-8") as f:
-    f.write("\n".join(lines) + "\n")
-os.chmod(tmp, 0o600)
-os.replace(tmp, path)
-PY
-
-if [ -n "$PASSWORD" ]; then
-    umask 077
-    printf '%s\n' "$PASSWORD" > "$VAR_DIR/.pending_password"
-    chmod 600 "$VAR_DIR/.pending_password" 2>/dev/null || true
-fi
-
-case "$TRIGGER_UPDATE" in
-    true|TRUE|1|yes|YES)
-        : > "$VAR_DIR/.trigger_update"
-        ;;
-    *)
-        rm -f "$VAR_DIR/.trigger_update" 2>/dev/null || true
-        ;;
-esac
-
-UI_CONFIG="$APP_DIR/ui/config"
-if [ -f "$UI_CONFIG" ]; then
-    sed -i -E "s/\"port\"[[:space:]]*:[[:space:]]*\"[0-9]+\"/\"port\": \"$PORT\"/g" "$UI_CONFIG" 2>/dev/null || true
-fi
-
-exit 0
+export hermes_password hermes_trigger_update
+exec python3 -I "$WRITER" config "$APP_DIR" "$VAR_DIR" \
+    "$PORT" "$USERNAME" "$PROXY" "$CHANNEL" "$MIRROR" "$PYPI_INDEX"

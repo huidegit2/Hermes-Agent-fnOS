@@ -239,7 +239,7 @@ class TestHermesFnOSPackaging(unittest.TestCase):
             bin_dir.mkdir(parents=True, exist_ok=True)
             script = bin_dir / "hermes-test"
             script.write_text("#!/tmp/old-seed/hermes-agent/.venv/bin/python\nprint('ok')\n", encoding="utf-8")
-            sup.relocate_seed_paths("/tmp/old-seed", str(td_path), lambda _m: None)
+            sup.offline_seed.relocate_seed_paths("/tmp/old-seed", str(td_path), lambda _m: None, stage=td_path)
             self.assertIn(str(td_path), script.read_text(encoding="utf-8"))
 
             # Test ANSI stripping and pre-seeded declined packages
@@ -254,10 +254,19 @@ class TestHermesFnOSPackaging(unittest.TestCase):
             # Test bundled static dist-webapp fast-path extraction + notranslate injection + low-RAM env
             import tarfile as _tf
             sup.PACKAGED_WEBAPP_DIR = td_path / "packaged-webapp" / "dist-webapp"
-            sup.PACKAGED_WEBAPP_STAMP = td_path / "packaged-webapp" / ".archive-stamp"
             fake_dist = td_path / "fake-dist" / "dist-webapp"
             fake_dist.mkdir(parents=True)
-            (fake_dist / "index.html").write_text("<!doctype html><html><head><title>Hermes</title></head><body>ok</body></html>", encoding="utf-8")
+            (fake_dist / "index.html").write_text("<!doctype html><html><head><title>Hermes</title></head><body><script src='./assets/app.js'></script></body></html>", encoding="utf-8")
+            (fake_dist / 'assets').mkdir()
+            (fake_dist / 'assets/app.js').write_text('ok')
+            (fake_dist / 'hermes-build.json').write_text(json.dumps({
+                'product': 'webapp', 'inputs': {'sourceHash': 'a' * 64},
+            }))
+            sup.hermes_bin().parent.mkdir(parents=True, exist_ok=True)
+            sup.hermes_bin().touch()
+            digest = mock.patch.object(sup.webapp_dist, 'source_hash', return_value='a' * 64)
+            digest.start()
+            self.addCleanup(digest.stop)
             fake_tar = td_path / "webapp-dist.tar.gz"
             with _tf.open(fake_tar, "w:gz") as tf:
                 tf.add(fake_dist, arcname="dist-webapp")

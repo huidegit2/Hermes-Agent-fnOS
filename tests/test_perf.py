@@ -61,6 +61,48 @@ async def call_asgi(app, method: str, path: str, headers: list[tuple[bytes, byte
     return start["status"], hdrs, body
 
 
+class TestPerfLoading(unittest.TestCase):
+    def test_source_imports_keep_independent_state_without_modifying_sys_path(self):
+        original = sys.path.copy()
+        first = load_module("_hermes_fnos_perf", PERF_PATH)
+        second = load_module("another_perf", PERF_PATH)
+        self.assertEqual(sys.path, original)
+        self.assertIsNot(first._models, second._models)
+        self.assertIsNot(first._hooks, second._hooks)
+
+    def test_isolated_pth_only_patches_gateway_on_first_upstream_import(self):
+        with tempfile.TemporaryDirectory() as td:
+            site = Path(td)
+            for suffix in ("", "_hooks", "_http", "_models"):
+                shutil.copyfile(PERF_PATH.with_name(f"portal_perf{suffix}.py"),
+                                site / f"_hermes_fnos_perf{suffix}.py")
+            (site / "_hermes_fnos_perf.pth").write_text(
+                "import _hermes_fnos_perf; _hermes_fnos_perf.install_gateway_perf()\n", encoding="utf-8")
+            upstream = site / "hermes_cli"
+            upstream.mkdir()
+            (upstream / "web_server_lifecycle.py").write_text(
+                "from types import SimpleNamespace\n"
+                "def build_listener_server():\n"
+                "    return SimpleNamespace(timeout_keep_alive=5), None\n", encoding="utf-8")
+            check = '''
+import site, sys
+site.addsitedir(sys.argv[1])
+site.addsitedir(sys.argv[1])
+perf = sys.modules["_hermes_fnos_perf"]
+gateway = sys.argv[2] == "gateway"
+assert sum(isinstance(f, perf._LazyPerfFinder) for f in sys.meta_path) == int(gateway)
+assert "hermes_cli" not in sys.modules
+from hermes_cli.web_server_lifecycle import build_listener_server
+assert build_listener_server()[0].timeout_keep_alive == (71 if gateway else 5)
+'''
+            env = dict(os.environ, HERMES_FNOS_WEB_PERF="1", HERMES_FNOS_UVLOOP="0", HERMES_FNOS_KEEPALIVE_S="71")
+            for command in ("gateway", "config"):
+                with self.subTest(command=command):
+                    result = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", check, td, command],
+                                            env=env, capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class TestPortalPerf(unittest.TestCase):
     def test_precompress_webapp_dist_and_idempotency(self) -> None:
         sup = load_module("hermes_fnos_sup_perf_test", SUPERVISOR_PATH)
