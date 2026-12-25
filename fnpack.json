@@ -27,7 +27,7 @@
       "icon_url": "./ICON_256.PNG",
       "readme_url": "./README.md",
       "bug_report_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/issues",
-      "details_updated_at": "2026-12-25T06:39:27+08:00",
+      "details_updated_at": "2026-12-25T10:46:55+08:00",
       "maintainer": "Nous Research",
       "maintainer_url": "https://github.com/NousResearch/hermes-agent",
       "distributor": "huidegit2",
@@ -250,6 +250,27 @@
               "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.1.1/com.hermes.agent-slim-arm64.fpk",
               "sha256": "4e0eeaf29342137e583b7804c130c7d4eea9817529ddcf8113d3f5a085568760",
               "size": 36181369
+            }
+          }
+        },
+        "1.1.1-1": {
+          "changelog": "启动自检改用本地运行时命令，超时不再触发重装。Full 修复先解压到临时目录，保留原运行环境和用户修改过的技能、插件、记忆及 SOUL.md，自检失败时回滚切换；按上游源码摘要选择 Webapp。缺少前端时单独恢复，更新时不再沿用旧前端路径。安装包中的前端在切换前检查入口和引用的资源；安装、配置和升级向导在写入失败时报告错误并回滚。同步监听端口时保留自定义字段，工作区路径被占用时提示处理；统一 Rust 和 Bash 守护进程的更新锁等待与重启准备流程。拆分离线部署、配置、静态资源、模型探测和 Gateway 调优模块；构建时固定上游源码标签。定时同步可按已推送标签补建未发布版本，或核对已发布安装包的 SHA-256 后补登 FnDepot。",
+          "updated_at": "2026-12-25T10:46:55+08:00",
+          "i18n": {
+            "en-US": {
+              "changelog": "Hermes Agent v1.1.1 packaged for x86_64 and ARM64 fnOS (build 1.1.1-1)."
+            }
+          },
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.1.1-1/com.hermes.agent-slim-x86_64.fpk",
+              "sha256": "ed2a97926bd6f9649906468f764b2db6ce278dbe6b9fcdb8d8ebba8ea39197b5",
+              "size": 36599027
+            },
+            "arm": {
+              "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.1.1-1/com.hermes.agent-slim-arm64.fpk",
+              "sha256": "fe8ed89d5ceaf180c4e7e65c906a74fde29a1cb4564bbfb97802b03469c52ab7",
+              "size": 36184845
             }
           }
         }
