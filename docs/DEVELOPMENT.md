@@ -1,4 +1,8 @@
-# 本地开发、自动同步与签名发布指南 (DEVELOPMENT)
+# 本地开发、自动同步与签名发布指南
+
+[本地构建](#本地构建) · [自动签名](#在-github-actions-中开启自动签名) · [发布流程](#构建验证与正式发布) · [发布恢复](#版本匹配与发布恢复)
+
+飞牛封装版本取自 [manifest](../manifest)。以 [v1.1.1-1](../CHANGELOG.md) 为例，`1.1.1` 对应上游稳定版，`-1` 是飞牛封装修订号。FPK、缓存归档、Git 标签和 FnDepot 记录使用完整封装版本，构建离线种子时检出上游 `v1.1.1`。
 
 ## 目录结构
 
@@ -11,8 +15,11 @@ Hermes-Agent-fnOS/
 ├── app/
 │   ├── scripts/install.sh    # 同步自上游的官方安装脚本（纯 LF，无 BOM）
 │   ├── server/supervisor.py  # 系统 Python 3 引导、维护门户和 Gateway 启动准备
+│   ├── server/deployment.py  # 原子写入和归档解压
 │   ├── server/offline_seed.py # Full 暂存、重定位和运行时切换
 │   ├── server/webapp_dist.py  # 上游构建摘要匹配、前端装配和预压缩
+│   ├── server/webapp_config.py # 合并端口、语言和首次启动默认值
+│   ├── server/gateway_env.py # 生成 Gateway 运行环境和网络设置
 │   ├── server/callbacks.py    # 向导配置写入与回滚
 │   ├── server/portal_perf*.py # 请求缓存、静态资源、模型探测和 Gateway 扩展
 │   └── ui/                   # 飞牛桌面快捷入口配置与官方图标
@@ -20,9 +27,12 @@ Hermes-Agent-fnOS/
 ├── cmd/                      # 飞牛生命周期回调（main、install/config/upgrade/uninstall）
 ├── config/                   # 飞牛 privilege（run-as: package）与 data-share 资源声明
 ├── wizard/                   # 飞牛安装/配置/升级/卸载向导 JSON
+├── native/                   # Rust 守护进程和 Python 原生扩展
 ├── scripts/
+│   ├── build_native.sh       # 构建指定架构的 Rust 程序与扩展
 │   ├── build_seed.sh         # 构建可重定位 Full .tar.xz 离线种子并导出跨平台 webapp-dist.tar.gz
 │   ├── e2e_offline_test.sh   # 异路径离线解压、重定位、鉴权与 Gateway HTTP 200 端到端测试
+│   ├── test_slim_fpk.sh      # 在对应 CPU 架构上验证已打包的 Slim 文件
 │   ├── fix_lf.py             # 统一清理 BOM 与 CRLF 并修正脚本执行权限
 │   ├── generate_icons.py     # 由官方源图生成飞牛所需的 64x64 / 256x256 PNG
 │   ├── reconcile_release.py  # 在定时同步前检查并补建未完成的发布
@@ -56,7 +66,7 @@ HERMES_APP_DIR="$FNOS_TEST_APP" python3 scripts/bench_catalog.py
 
 基准使用合成数据，分进程比较冷加载、额外常驻内存和精确命中耗时。原生路径会在命中时解析 JSON，单项热查可能更慢。该测试不代表真实模型设置页延迟或整机内存。
 
-Release 工作流会在 x86_64 和 ARM64 Linux 运行器上分别解开对应的 Slim 包，检查前端入口、运行原生组件测试并记录上述基准。可在同架构 Linux 主机上执行 `bash scripts/test_slim_fpk.sh dist/com.hermes.agent-slim-arm64.fpk` 复测 ARM64 包。测试版通过开发分支手动触发，勾选 `dry_run` 后仅上传 Actions 构建产物，跳过 Release 和 FnDepot 更新。
+Release 工作流会在 x86_64 和 ARM64 Linux 运行器上分别解开对应的 Slim 包，检查前端入口、运行原生组件测试并记录上述基准。复测命令见[本地构建](#本地构建)。
 
 ### 模型设置与内存复测（1.0.8-7）
 
@@ -84,26 +94,39 @@ Release 工作流会在 x86_64 和 ARM64 Linux 运行器上分别解开对应的
 
 每次申请连接票据都调用上游接口。启动阶段的 `POST /api/gateway-connections/last-used` 和 `POST /api/sessions/owner-backfill` 只涉及连接记录和会话归属，两者的内容均不在读取缓存内。`PATCH /api/ui-preferences` 在写入前后分别清除偏好数据及其在途请求。其余写入仍完整失效。升级上游后若这些接口修改了更多数据，需要重新检查失效范围。
 
-## 本地构建（Linux / WSL）
+## 本地构建
+
+在 x86_64 Linux 或 WSL 的仓库根目录执行。先按[原生运行时说明](#rust-原生运行时)准备编译工具和 ARM64 目标。首次构建需要联网。Full 端到端脚本会临时使用端口 `19120`。
 
 ```bash
-# 1. 运行静态、FnDepot V2 索引校验与单元测试
-python3 scripts/fix_lf.py
+# 1. 检查索引、Rust 代码和单元测试
 python3 scripts/update_fnpack.py --validate
+cargo fmt --manifest-path native/Cargo.toml --check
+cargo clippy --manifest-path native/Cargo.toml --locked --all-targets -- -D warnings
+cargo test --manifest-path native/Cargo.toml --locked
+export FNOS_TEST_APP="$(mktemp -d)"
+bash scripts/build_native.sh x86 "$FNOS_TEST_APP"
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 
-# 2. 构建 Full x86_64（同时自动产出跨平台静态 webapp-dist-<ver>.tar.gz）
+# 2. 构建 Full，并在另一目录解压种子、验证登录页和停止流程
 ./build.sh full x86
-
-# 3. 端到端离线启动实测
 ./scripts/e2e_offline_test.sh
 
-# 4. 构建双架构 Slim（自动内嵌第 2 步生成的 webapp-dist-<ver>.tar.gz）
+# 3. 复用同一版本的预编译 Webapp 构建两个 Slim 包
 ./build.sh slim x86
 ./build.sh slim arm
+
+# 4. 在 x86_64 主机验证 x86_64 包
+bash scripts/test_slim_fpk.sh dist/com.hermes.agent-slim-x86_64.fpk
 ```
 
-本地带飞牛开发者证书签名构建：
+要验证 ARM64 包，将它和同一提交的源码放到 ARM64 Linux 主机上，在仓库根目录运行 `bash scripts/test_slim_fpk.sh dist/com.hermes.agent-slim-arm64.fpk`。交叉编译成功后仍需在目标架构加载扩展并运行守护进程。
+
+默认缓存位于 `$HOME/.cache/hermes-fnos-build`，可在构建前导出 `HERMES_BUILD_CACHE` 指向其他目录。`build.sh` 会复用已有的 `hermes-seed-<版本>-x86_64.tar.xz`。如果只有种子而缺少 `webapp-dist-<版本>.tar.gz`，请换用空缓存重新构建 Full，或通过 `HERMES_WEBAPP_TAR` 指定同版本的静态前端归档。缺少该归档时，本地 Slim 构建仍可完成，但包内前端检查会失败。
+
+仅在需要修复换行或执行权限时运行 `python3 scripts/fix_lf.py`。此命令会改写工作区文件，运行后请检查差异。
+
+如需在本地签名，构建时指定飞牛开发者证书和私钥路径。
 
 ```bash
 FNPACK_KEY=/path/to/developer.key \
@@ -113,25 +136,35 @@ FNPACK_CERT=/path/to/developer.crt \
 
 ## 在 GitHub Actions 中开启自动签名
 
-默认未配置 Secrets 时，流水线会以 `--nosign` 构建未签名安装包。配置好以下两个 Repository Secrets 后，所有自动同步与 Release 产物都会**自动使用飞牛开发者证书签名**：
+在仓库 **Settings → Secrets and variables → Actions → New repository secret** 中分别添加两项配置。仅当两项均已配置时，工作流才会使用飞牛开发者证书签名。缺少任意一项时，构建命令会使用 `--nosign`。
 
-进入仓库 **Settings → Secrets and variables → Actions → New repository secret**：
-
-1. `FNPACK_KEY`：粘贴 `developer.key` 的完整 PEM 文本内容
-2. `FNPACK_CERT`：粘贴 `developer.crt` 的完整 PEM 文本内容
+| Repository Secret | 内容 |
+|---|---|
+| `FNPACK_KEY` | `developer.key` 的完整 PEM 文本 |
+| `FNPACK_CERT` | `developer.crt` 的完整 PEM 文本 |
 
 > 请切勿将 `developer.key` 提交到 Git 仓库。Workflow 在构建结束后会在 `if: always()` 步骤中立即销毁临时私钥文件。
 
-## 手动触发上游同步或重打 Release
+## 构建验证与正式发布
 
-- **手动检查/同步上游**：在仓库 **Actions → Sync Upstream Hermes Agent → Run workflow**，留空即自动追踪最新稳定版，也可指定 `v1.0.x` 或勾选 `force` 强制重发。
-- **手动重新构建当前版本**：在 **Actions → Build and Release FPK → Run workflow**，可勾选 `dry_run` 仅跑构建与 E2E 而不覆盖 Release。
+| 目标 | 入口与参数 |
+|---|---|
+| 仅验证分支 | 在 [Build and Release FPK](https://github.com/huidegit2/Hermes-Agent-fnOS/actions/workflows/release.yml) 点击「Run workflow」，选择分支并勾选 `dry_run`。工作流保留构建产物，跳过 GitHub Release 和 FnDepot 更新。 |
+| 发布飞牛封装修订版 | 更新 `manifest` 和 `CHANGELOG.md`，等待主分支 CI 通过。为已验证的提交创建 `v<封装版本>` 标签，推送标签即自动启动正式构建。 |
+| 手动同步上游 | 在 [Sync Upstream Hermes Agent](https://github.com/huidegit2/Hermes-Agent-fnOS/actions/workflows/sync-upstream.yml) 点击「Run workflow」。留空 `tag` 检查最新稳定版，也可指定完整上游标签，如 `v1.1.1`。有更新时会提交、打标签并调用发布工作流。 |
 
+手动构建的 `version` 必须与所选提交的 `manifest` 一致。`overwrite` 会替换同名 Release 的文件并更新索引，`force` 还可能移动已有标签。常规发版请保留两者的默认关闭状态。
+
+正式构建先验证 Full 离线启动，再分别构建并测试两个 Slim 包。发布后核对以下三项。
+
+1. GitHub Release 已公开，未标记为预发布。三个 FPK、`SHA256SUMS.txt` 和签名说明齐全。
+2. 每个文件的 SHA-256 与清单一致。可按[安装包校验说明](TROUBLESHOOTING.md#校验安装包)复核。
+3. `main` 上的 [fnpack.json](../fnpack.json) 已登记相同版本，两份 Slim 的下载地址、字节数与 SHA-256 均与发布文件一致。拉取索引提交后运行 `python3 scripts/update_fnpack.py --validate`。
+
+可对照 [v1.1.1-1 的六项发布任务](https://github.com/huidegit2/Hermes-Agent-fnOS/actions/runs/51710148076)查看执行顺序。Full 测试模拟 fnOS 回调并检查 Gateway 登录页，真实设备上的安装向导、权限和共享目录挂载仍需单独验证。
 
 ## 版本匹配与发布恢复
 
-构建入口、种子导出和离线测试默认共用 `$HOME/.cache/hermes-fnos-build`。可用 `HERMES_BUILD_CACHE` 指定其他目录。
-
-封装版本可带数字修订号，例如 `1.1.1-1` 对应上游 `v1.1.1`。构建种子时检查缓存源码和标签，跳过会跟随最新稳定版的仓库更新阶段。运行时用托管 Node 执行上游 `freshness.mjs`，核对 `hermes-build.json` 中的 `inputs.sourceHash`。只在当前准备进程内缓存，更新或切换运行时后重新计算。
+构建新种子时检查缓存源码与标签是否一致。运行时使用托管 Node 执行上游 `freshness.mjs`，核对 `hermes-build.json` 中的 `inputs.sourceHash`，并检查入口文件及其引用的资源。摘要只在当前准备进程内缓存，更新或切换运行时后重新计算。若无匹配的预编译前端，启动器会尝试调用 `hermes webapp --build-only`。
 
 定时同步会检查当前 manifest 对应的远端标签和 Release。若已有标签但缺少 Release 和索引记录，复用原提交重新构建。若只有索引缺失，先按发布清单验证两个 Slim 包，再写入 FnDepot。已有索引却缺少 Release、草稿、预发布或资产不全时保留现场，请按工作流警告人工核查。

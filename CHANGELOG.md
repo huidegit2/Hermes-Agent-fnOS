@@ -2,13 +2,23 @@
 
 ## [1.1.1-1] - 2026-12-25
 
-本次为飞牛封装修订版，沿用上游 Hermes Agent v1.1.1。
+本次为[飞牛封装修订版 v1.1.1-1](https://github.com/huidegit2/Hermes-Agent-fnOS/releases/tag/v1.1.1-1)，沿用上游 [Hermes Agent v1.1.1](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.1)。已有 v1.1.1 的用户可通过 FnDepot 更新 Slim，或在飞牛应用中心覆盖安装对应的 FPK。
 
 - 启动自检改用本地运行时命令，超时不再触发重装。Full 修复先解压到临时目录，保留原运行环境和用户修改过的技能、插件、记忆及 SOUL.md，自检失败时回滚切换。
 - 按上游源码摘要选择 Webapp。缺少前端时单独恢复，更新时不再沿用旧前端路径。安装包中的前端在切换前检查入口和引用的资源。
 - 安装、配置和升级向导在写入失败时报告错误并回滚。同步监听端口时保留自定义字段，工作区路径被占用时提示处理。
 - 统一 Rust 和 Bash 守护进程的更新锁等待与重启准备流程。拆分离线部署、配置、静态资源、模型探测和 Gateway 调优模块。
 - 构建时固定上游源码标签。定时同步可按已推送标签补建未发布版本，或核对已发布安装包的 SHA-256 后补登 FnDepot。
+
+| 正式版安装包 | 文件大小 | FnDepot |
+|---|---:|---|
+| [Slim x86_64](https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.1.1-1/com.hermes.agent-slim-x86_64.fpk) | 34.9 MiB | 已收录 |
+| [Slim ARM64](https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.1.1-1/com.hermes.agent-slim-arm64.fpk) | 34.5 MiB | 已收录 |
+| [Full x86_64](https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.1.1-1/com.hermes.agent-full-x86_64.fpk) | 805.5 MiB | 手动安装 |
+
+本版未使用飞牛开发者证书签名（`--nosign`）。三个安装包的 SHA-256 均与[发布清单](https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.1.1-1/SHA256SUMS.txt)一致。
+
+[发布流水线](https://github.com/huidegit2/Hermes-Agent-fnOS/actions/runs/51710148076)通过了 94 项 Python 测试、1 项 Rust 测试，以及 x86_64 和 ARM64 各 7 项 Slim 包内测试。Full 离线环境在不同路径解压后成功启动，Gateway 登录页返回 HTTP 200。以上验证在 Linux 运行器上完成，未覆盖真实飞牛 NAS 安装。
 
 ## [1.1.1] - 2026-12-24
 

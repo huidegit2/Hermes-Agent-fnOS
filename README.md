@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>把开源自主 AI Agent，装进你的飞牛 NAS</strong><br>
-  官方 Hermes Agent · 原生 `.fpk` · 无需 Docker · 数据留在自己的设备上
+  Hermes Agent · 原生 <code>.fpk</code> · 无需 Docker · 配置与会话保存在 NAS
 </p>
 
 <p align="center">
@@ -18,6 +18,7 @@
 
 <p align="center">
   <a href="#选择安装包">选择安装包</a> ·
+  <a href="#通过-fndepot-外部应用源安装">FnDepot</a> ·
   <a href="#快速安装">快速安装</a> ·
   <a href="#数据与升级">数据与升级</a> ·
   <a href="#内存与网络优化">内存与网络优化</a> ·
@@ -28,58 +29,53 @@
 
 ## 在 NAS 上运行自己的 Hermes
 
-这是 [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) 的飞牛 fnOS **原生应用封装**：使用上游 Hermes Agent、官方名称与图标，在 NAS 上提供 Gateway 和 Web 工作台。
+本项目把 [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) 封装为飞牛 fnOS 原生应用。通过应用中心管理 Gateway，在浏览器中使用中文工作台。配置、会话、记忆与技能保存在 NAS 上。调用在线模型时，请求会发送到你配置的模型服务。
 
-- **不是 Docker 容器**：通过飞牛应用生命周期启动、停止、升级和卸载。
-- **不是另一个分叉版 Agent**：核心程序和更新流程跟随上游项目。
-- **不是云端托管服务**：配置、记忆、会话和技能保存在 NAS 的应用数据目录。
-
-> [!IMPORTANT]
-> 首次安装请设置管理员密码。模型 API Key 和机器人凭据只添加到你信任的实例中。PyPI 镜像会改变依赖包下载来源；默认使用官方源，选择镜像时请使用可信服务商。
+从 [v1.1.1-1](https://github.com/huidegit2/Hermes-Agent-fnOS/releases/tag/v1.1.1-1) 起，启动自检超时会保留现有环境。若只有工作台前端缺失，应用会单独恢复 Webapp。详见[更新日志](CHANGELOG.md)。
 
 ## 核心特点
 
 | 特点 | 说明 |
 |---|---|
-| 原生 `.fpk` | 不依赖 Docker；由 fnOS 应用中心管理生命周期 |
+| 原生 `.fpk` | 通过 fnOS 应用中心安装、启停、升级和卸载 |
 | 官方 Hermes | 基于 NousResearch 上游，通过 `hermes gateway run --replace` 提供工作台与 Gateway |
 | 数据留在 NAS | 配置、会话、记忆、Skills 与共享工作区持久化 |
 | 两种安装形态 | Slim 在线引导版与 x86_64 Full 离线预装版 |
 | ARM64 低内存调优 | 原生守护进程、进程组清理、内存回收与预编译 Web 前端 |
-| 中文开箱即用 | 默认简体中文；语言选择跨刷新保留 |
+| 中文工作台 | 默认简体中文，刷新页面后保留语言选择 |
 
 ## 选择安装包
 
-从 [GitHub Releases](https://github.com/huidegit2/Hermes-Agent-fnOS/releases) 下载适合你 NAS 架构的 `.fpk`。
+在飞牛系统信息中查看 CPU 型号，按架构和首次启动时的网络条件选择一个安装包。下表链接始终指向[最新正式版](https://github.com/huidegit2/Hermes-Agent-fnOS/releases/latest)。
 
-| 文件 | 架构 | 大约体积 | 适用场景 |
-|---|---|---:|---|
-| `com.hermes.agent-slim-arm64.fpk` | ARM64 | 34 MB | ARM64 飞牛；小包安装，首次启动联网准备上游环境 |
-| `com.hermes.agent-slim-x86_64.fpk` | x86_64 | 35 MB | x86 飞牛；小包安装，首次启动联网准备上游环境 |
-| `com.hermes.agent-full-x86_64.fpk` | x86_64 | ~790 MB | x86 飞牛离线或内网环境；内置预装运行环境 |
+| NAS 处理器 | 首次启动 | 下载 FPK |
+|---|---|---|
+| x86_64（Intel / AMD） | 可联网下载源码和依赖 | [Slim x86_64](https://github.com/huidegit2/Hermes-Agent-fnOS/releases/latest/download/com.hermes.agent-slim-x86_64.fpk) |
+| ARM64（如 RK3566、RK3588） | 可联网下载源码和依赖 | [Slim ARM64](https://github.com/huidegit2/Hermes-Agent-fnOS/releases/latest/download/com.hermes.agent-slim-arm64.fpk) |
+| x86_64（Intel / AMD） | 离线部署，包内已含运行环境 | [Full x86_64](https://github.com/huidegit2/Hermes-Agent-fnOS/releases/latest/download/com.hermes.agent-full-x86_64.fpk) |
 
-Slim 包内置预编译静态 Web 前端。与安装的上游源码匹配时可直接使用。Full 离线包目前提供 x86_64 架构。
+Slim 包内置预编译 Webapp，源码匹配时可直接使用。Full 可离线完成首次部署，使用在线模型或执行上游更新时仍需连通对应的服务。
+
+手动安装前，下载同一版本的 [SHA256SUMS.txt](https://github.com/huidegit2/Hermes-Agent-fnOS/releases/latest/download/SHA256SUMS.txt)，按[校验步骤](docs/TROUBLESHOOTING.md#校验安装包)核对文件。安装指定版本时，请从[对应的发布页](https://github.com/huidegit2/Hermes-Agent-fnOS/releases)同时下载安装包和清单。
 
 ## 通过 FnDepot 外部应用源安装
 
-本仓库已按 [FnDepot 外部应用源 V2 规范](https://github.com/EWEDLCM/FnDepot) 提供根目录 [`fnpack.json`](fnpack.json)，支持在 FnDepot 客户端（`> 0.0.7`）中直接添加本仓库作为外部源，自动按 NAS 架构（`x86` / `arm`）匹配安装包并校验 SHA-256：
+在 [FnDepot](https://github.com/EWEDLCM/FnDepot) 客户端（版本高于 0.0.7）中添加外部源，任选下表中的一个地址。客户端会根据 [V2 索引](fnpack.json) 匹配 NAS 架构并校验 SHA-256。
 
-- **GitHub 仓库地址**：`https://github.com/huidegit2/Hermes-Agent-fnOS`
-- **JSON 直链地址**：`https://raw.githubusercontent.com/huidegit2/Hermes-Agent-fnOS/main/fnpack.json`
+| 类型 | 地址 |
+|---|---|
+| GitHub 仓库 | `https://github.com/huidegit2/Hermes-Agent-fnOS` |
+| JSON 直链 | `https://raw.githubusercontent.com/huidegit2/Hermes-Agent-fnOS/main/fnpack.json` |
 
-> [!NOTE]
-> FnDepot 源默认分发轻量引导版（Slim，x86_64 / ARM64）；如需离线内网全量预装版（Full x86_64），请从 [GitHub Releases](https://github.com/huidegit2/Hermes-Agent-fnOS/releases) 手动下载安装。
+FnDepot 分发 x86_64 和 ARM64 的 Slim 包。需要离线预装时，请在[上表](#选择安装包)下载 Full x86_64 并手动安装。
 
 ## 快速安装
 
-1. 打开飞牛「**应用中心 → 设置 → 手动安装应用**」，上传对应架构的 `.fpk`。
-2. 安装向导中设置 Web 端口、管理员账号和密码。
-3. 按网络情况配置：
-   - **HTTP/HTTPS 代理（可选）**：可用于访问 GitHub、上游服务和模型 API。
-   - **下载加速源（可选）**：直连（默认），或选择华为云、阿里云、腾讯云 PyPI 镜像来加速 Python 依赖。
-   - **自定义 PyPI 地址（可选）**：填写兼容的 HTTPS `simple` 索引。
-4. 启动应用，从飞牛桌面入口打开工作台。首次安装会显示中文进度页，完成后进入 Hermes 登录页面。
-5. 工作台默认使用简体中文；在模型设置中添加你自己的 Provider/API Key。
+1. 从 FnDepot 安装，或打开飞牛「**应用中心 → 设置 → 手动安装应用**」上传 `.fpk`。
+2. 在向导中设置工作台端口（默认 `9120`）、管理员账号（默认 `admin`）和登录密码。端口已被占用时，可改用 `1024–65535` 范围内的空闲端口。
+3. 默认直连官方源。如需加速 Python 依赖下载，可选择可信的 [PyPI 镜像](#下载源与安全)。访问 GitHub 或模型服务需要代理时，填写 HTTP/HTTPS 代理地址。
+4. 启动应用，从飞牛桌面打开工作台，等待中文进度页切换到登录页。也可以在局域网浏览器中打开 `http://<NAS-IP>:9120`，将地址和端口替换为实际值。
+5. 使用向导中设置的账号和密码登录，在模型设置中选择服务商并填写 API Key。仅在你信任的实例中添加模型和机器人凭据。
 
 > [!NOTE]
 > PyPI 镜像只改变 Python 依赖索引，**Git 源码仍固定从官方 GitHub 获取**。官方 uv 二进制仍进行上游 SHA256 校验，依赖锁文件的哈希校验也保持启用。镜像缺包或不可用时，可切回直连或配置代理。
@@ -88,24 +84,26 @@ Slim 包内置预编译静态 Web 前端。与安装的上游源码匹配时可�
 
 | 内容 | 默认位置 | 升级行为 |
 |---|---|---|
-| Hermes 程序 | `$TRIM_PKGVAR/hermes-agent` | 上游 Git checkout；支持官方原地更新 |
+| Hermes 程序 | `$TRIM_PKGVAR/hermes-agent` | 由上游 Git 仓库管理，支持原地更新 |
 | 配置、密钥和运行状态 | `$TRIM_PKGVAR/home` | 升级保留，包括 `config.yaml`、`.env`、会话、记忆与技能 |
 | NAS 共享工作区 | `hermes/workspace` | 挂载到 `$HERMES_HOME/workspace`，飞牛文件管理可访问 |
 | 安装设置和日志 | `$TRIM_PKGVAR` | 端口、代理、PyPI 镜像和引导日志 |
 
-### 官方原地更新
+### 升级飞牛封装
 
-在「**应用中心 → Hermes Agent → 配置**」中选择下次启动运行官方 `hermes update`。更新前会停止 Gateway 以释放内存，更新完成后再由守护进程拉起服务。已设置的 PyPI 镜像会用于依赖安装。
+从 `v1.1.1` 升级到 `v1.1.1-1` 时，Slim 用户可通过 FnDepot 更新。手动升级请下载同一架构和类型的新版 `.fpk`，在应用中心覆盖安装。后缀 `-1` 表示飞牛封装修订号，上游版本仍为 `v1.1.1`。仅运行 `hermes update` 无法更新飞牛的启动脚本、守护进程和向导。
 
-### 覆盖升级 `.fpk`
+覆盖安装会保留应用数据目录 `$TRIM_PKGVAR` 和共享工作区。升级前建议分别备份这两处的重要数据。升级后检查能否登录、原有会话是否可见，以及工作区文件是否可访问。
 
-下载新版本并在飞牛应用中心覆盖安装。fnOS 替换只读应用包，`$TRIM_PKGVAR` 中的数据与配置保留。发布说明会标注包的签名状态；Release 同时提供 SHA256 校验文件。
+### 更新上游 Hermes Agent
 
-启动时通过本地命令自检。Full 修复会在同一卷暂存运行环境，旧运行环境保存在 `$TRIM_PKGVAR/hermes-runtime.backup-*`。修复前需预留一份完整运行环境的空间。确认服务与数据正常后，可自行清理旧备份。升级前建议单独备份重要数据。
+打开「**应用中心 → Hermes Agent → 配置**」，在「上游原地更新动作」中选择「下次启动时执行官方 hermes update 原地更新」，保存并重启。应用会先停止 Gateway，更新完成后重新核对 Webapp，再启动服务。
+
+若 Full 启动时需要修复运行环境，请在应用数据卷预留一份完整解压环境的空间。旧环境的备份位置和自检失败处理方法见[运行环境修复](docs/TROUBLESHOOTING.md#运行环境修复)。
 
 ## 内存与网络优化
 
-- 首次运行会按需精简未配置的重量级默认插件和后台技能整理；可以之后在 Hermes Web 设置中重新启用。
+- 首次运行会按需禁用占用资源较多的默认插件和后台技能整理，之后可在 Hermes 工作台中重新启用。
 - 默认由 Rust 守护进程托管 Gateway，原生组件不可用时回退到 Bash，异常退出使用退避重启，停止时回收 Gateway 子进程组。
 - 对 glibc arena、安装并发和 Node.js 构建堆做限制，并在 Gateway 空闲时尝试回收可释放的堆内存。
 - 启动时核对上游 Webapp 构建摘要。若更新后没有匹配的预编译前端，会尝试在 NAS 上重新构建，请预留内存和磁盘空间。
@@ -114,19 +112,15 @@ Slim 包内置预编译静态 Web 前端。与安装的上游源码匹配时可�
 
 ## 下载源与安全
 
-- **直连官方源**：默认选项。
-- **华为云 / 阿里云 / 腾讯云 PyPI**：用于 Python 依赖下载。
-- **自定义 PyPI HTTPS simple 索引**：适用于自建或组织内镜像。
-
-镜像仅是下载索引，不代表本项目对镜像运营方背书。失败时可切回官方直连或配置代理。源码始终从官方 GitHub 获取，不支持通过 PyPI 镜像更换源码仓库。
+默认从官方源下载依赖。可在安装或配置向导中选择华为云、阿里云或腾讯云 PyPI 镜像，也可填写自建的 HTTPS `simple` 索引。请选择你信任的镜像服务商。遇到下载错误时，请按[首次启动排障指南](docs/TROUBLESHOOTING.md#首次启动下载缓慢或失败)检查失败步骤。
 
 ## 自动构建与上游同步
 
-仓库包含以下 GitHub Actions：
-
-- `CI Checks`：脚本语法、配置与单元测试。
-- `Build and Release FPK`：构建 Full/Slim 安装包，执行离线 E2E 并发布 Release。
-- `Sync Upstream`：每 6 小时自动检查上游 Hermes Agent 新稳定版，保持与上游版本号一致，自动同步封装资源、构建双架构安装包并更新 FnDepot 索引。
+| GitHub Actions | 工作内容 |
+|---|---|
+| [CI Checks](.github/workflows/ci.yml) | 检查脚本和 FnDepot 索引，执行 Rust 与 Python 测试 |
+| [Build and Release FPK](.github/workflows/release.yml) | 验证 Full 离线启动，在两种 CPU 架构上分别测试 Slim，发布安装包和校验清单，更新 FnDepot |
+| [Sync Upstream Hermes Agent](.github/workflows/sync-upstream.yml) | 每 6 小时检查上游稳定版，先核对当前发布和索引，再同步新版本 |
 
 发布是否签名以对应 Release 说明为准。构建流水线需要仓库配置可用的 fnOS 签名证书 Secrets 才会输出已签名安装包。
 
@@ -144,4 +138,4 @@ Slim 包内置预编译静态 Web 前端。与安装的上游源码匹配时可�
 - 上游许可：[MIT License](UPSTREAM_LICENSE)
 - 本 fnOS 封装：[MIT License](LICENSE)
 
-遵循上游许可要求；本仓库不复用或分发 Nous Research 官方 OAuth 客户端凭据。
+本仓库遵循上游许可要求，不复用或分发 Nous Research 官方 OAuth 客户端凭据。
