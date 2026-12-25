@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import gzip
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -263,6 +264,27 @@ def source_hash(install: Path, tools: Path, lib_dir: Path | None = None) -> str 
         raise RuntimeError('无法使用托管 Node 核对 Webapp 版本，请检查工具链后重试。') from exc
 
 
+class _EntryAssets(HTMLParser):
+    """Preload hints are not entry scripts. Ignore markup inside comments and JS."""
+
+    def __init__(self):
+        super().__init__()
+        self.scripts = set()
+        self.resources = set()
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in ('script', 'link'):
+            return
+        attribute = 'src' if tag == 'script' else 'href'
+        url = dict(attrs).get(attribute) or ''
+        if not url or url.startswith(('//', '#')) or ':' in url:
+            return
+        name = url.partition('?')[0].partition('#')[0].removeprefix('./').removeprefix('/')
+        self.resources.add(name)
+        if tag == 'script' and name.endswith(('.js', '.mjs')):
+            self.scripts.add(name)
+
+
 def compatible(dist: Path, expected: str | None) -> bool:
     if not (dist / 'index.html').is_file() or (dist / '.hermes-stale').exists():
         return False
@@ -273,10 +295,16 @@ def compatible(dist: Path, expected: str | None) -> bool:
             if info['product'] != 'webapp' or info['inputs']['sourceHash'] != expected:
                 return False
         html = (dist / 'index.html').read_text(encoding='utf-8')
-        refs = re.findall(r'''(?:src|href)=["'](?:\.?/)?(assets/[^"'?#]+)''', html)
-        if expected and not any(name.endswith('.js') for name in refs):
+        assets = _EntryAssets()
+        assets.feed(html)
+        assets.close()
+        if not assets.scripts or '<html' not in html.lower():
             return False
-        return '<html' in html.lower() and all((dist / name).is_file() for name in refs)
+        for name in assets.resources:
+            path = dist / name
+            if '..' in Path(name).parts or path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                return False
+        return True
     except (OSError, KeyError, TypeError, ValueError):
         return False
 

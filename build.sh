@@ -45,6 +45,7 @@ VERSION="${VERSION:-$(awk -F= '$1 ~ /^version[[:space:]]*$/ {gsub(/[[:space:]]/,
 [ -n "$VERSION" ] || { echo "无法从 manifest 读取 version" >&2; exit 1; }
 
 CACHE_ROOT="${HERMES_BUILD_CACHE:-$HOME/.cache/hermes-fnos-build}"
+export HERMES_BUILD_CACHE="$CACHE_ROOT"
 mkdir -p "$CACHE_ROOT" dist
 
 echo "==> [1/6] 校验图标与打包必需文件 (mode=${MODE}, arch=${OUT_SUFFIX}, version=${VERSION})..."

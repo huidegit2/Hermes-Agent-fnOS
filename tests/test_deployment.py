@@ -109,6 +109,38 @@ class DeploymentTests(unittest.TestCase):
             self.assertFalse(self.web.stage_renderer(file, self.dist, digest, print))
             self.assertEqual((self.dist / 'assets/main-x.js').read_text(), 'b')
 
+    def test_preloads_cannot_replace_entry_and_empty_assets_fall_back_to_checkout(self):
+        self.renderer(self.dist)
+        self.renderer(self.checkout)
+        entry = self.dist / 'index.html'
+        preload = '<link rel="modulepreload" href="./assets/main-x.js">'
+        entry.write_text('<html><head>' + preload + '</head><!-- <script src="./assets/main-x.js"></script> --></html>')
+        with mock.patch.object(self.web, 'source_hash', return_value='a'):
+            self.assertEqual(self.sup.resolve_active_webapp_dist(), self.checkout)
+            self.renderer(self.dist)
+            (self.dist / 'assets/main-x.js').write_bytes(b'')
+            self.assertEqual(self.sup.resolve_active_webapp_dist(), self.checkout)
+            self.renderer(self.dist)
+            entry.write_text(entry.read_text().replace('<head>', '<head><link href="./assets/theme.css">'))
+            (self.dist / 'assets/theme.css').touch()
+            self.assertEqual(self.sup.resolve_active_webapp_dist(), self.checkout)
+
+    def test_basic_configuration_is_repeatable_and_preserves_custom_changes(self):
+        path = self.sup.HERMES_HOME / 'config.yaml'
+        path.write_text('model: test\n')
+        basic = self.sup.webapp_config.initialize_basic
+        basic(path, 9120)
+        first = path.read_bytes()
+        basic(path, 9120)
+        self.assertEqual(path.read_bytes(), first)
+        basic(path, 9121)
+        self.assertEqual(path.read_bytes(), first.replace(b'9120', b'9121'))
+        custom = first.replace(b'  port:', b'  isolate_listener: true\n  port:')
+        path.write_bytes(custom)
+        with self.assertRaises(RuntimeError):
+            basic(path, 9121)
+        self.assertEqual(path.read_bytes(), custom)
+
     def test_full_frontend_only_and_broken_slim_rollback(self):
         self.assertTrue(self.web.stage_renderer(self.archive(full=True), self.dist, 'a', print, full=True))
         stamp = self.dist.parent / '.archive-stamp'

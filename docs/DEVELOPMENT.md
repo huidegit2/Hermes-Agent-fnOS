@@ -130,6 +130,8 @@ FNPACK_CERT=/path/to/developer.crt \
 
 ## 版本匹配与发布恢复
 
+构建入口、种子导出和离线测试默认共用 `$HOME/.cache/hermes-fnos-build`。可用 `HERMES_BUILD_CACHE` 指定其他目录。
+
 封装版本可带数字修订号，例如 `1.1.1-1` 对应上游 `v1.1.1`。构建种子时检查缓存源码和标签，跳过会跟随最新稳定版的仓库更新阶段。运行时用托管 Node 执行上游 `freshness.mjs`，核对 `hermes-build.json` 中的 `inputs.sourceHash`。只在当前准备进程内缓存，更新或切换运行时后重新计算。
 
 定时同步会检查当前 manifest 对应的远端标签和 Release。若已有标签但缺少 Release 和索引记录，复用原提交重新构建。若只有索引缺失，先按发布清单验证两个 Slim 包，再写入 FnDepot。已有索引却缺少 Release、草稿、预发布或资产不全时保留现场，请按工作流警告人工核查。

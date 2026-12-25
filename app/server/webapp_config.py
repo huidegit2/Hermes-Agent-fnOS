@@ -41,12 +41,18 @@ def initialize_basic(path: Path, port: int) -> None:
     """Without the managed YAML reader, append only to a simple flat mapping."""
     from deployment import atomic_text
     text = path.read_text(encoding='utf-8') if path.exists() else ''
-    for line in text.splitlines():
+    # Recognise the exact block we generated. Any custom fields still require the YAML reader.
+    template = '\nwebapp:\n  enabled: true\n  host: 0.0.0.0\n  port: {}\n\ndisplay:\n  language: zh\n'
+    suffix = re.escape(template).replace(re.escape('{}'), r'[0-9]+')
+    prefix = re.sub(suffix + r'\Z', '', text)
+    for line in prefix.splitlines():
         if not line.strip() or line.lstrip().startswith('#'):
             continue
         if not re.fullmatch(r'(?!webapp\s*:|display\s*:)[\w-]+:\s+[\w./-]+\s*', line):
             raise RuntimeError('缺少托管 Python，无法合并已有 config.yaml。已保留原文件，请修复运行环境。')
-    atomic_text(path, text + f'\nwebapp:\n  enabled: true\n  host: 0.0.0.0\n  port: {port}\n\ndisplay:\n  language: zh\n')
+    updated = prefix + template.format(port)
+    if updated != text:
+        atomic_text(path, updated)
 
 
 if __name__ == '__main__':
