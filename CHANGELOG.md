@@ -1,5 +1,14 @@
 # 更新日志 (CHANGELOG)
 
+## [1.1.1-2] - 2026-12-27
+
+本次飞牛封装修订沿用上游 [Hermes Agent v1.1.1](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.1)（[源码提交 4f19896](https://github.com/NousResearch/hermes-agent/commit/4f19896848cf7d09d934ec99c12f1c2e6c7de6ec)）。已核对上游安装脚本、图标、许可证和两种架构的 uv 0.13.5 校验值。
+
+- Rust 和 Bash 守护进程在 Gateway 退出后清理旧进程组，减少重启时因残留子进程占用端口而启动失败的情况。
+- Full 切换运行环境时记录恢复进度。若进程中断，下次启动或重试时会先回滚未完成的切换。Slim 引导安装中断后会继续安装，即使已经生成命令行启动器。
+- Webapp 新增完整目录校验，覆盖按需加载的模块、修改后的页面和 gzip 文件。升级时会重新生成缺少校验记录的旧版前端副本。
+- Full 打包前检查离线种子的版本、架构、重定位信息和必需文件。上游同步同时推送主分支和标签，构建、验证与发布使用同一提交，发布前再次核对远端标签。
+
 ## [1.1.1-1] - 2026-12-25
 
 本次为[飞牛封装修订版 v1.1.1-1](https://github.com/huidegit2/Hermes-Agent-fnOS/releases/tag/v1.1.1-1)，沿用上游 [Hermes Agent v1.1.1](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.1)。已有 v1.1.1 的用户可通过 FnDepot 更新 Slim，或在飞牛应用中心覆盖安装对应的 FPK。

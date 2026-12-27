@@ -57,6 +57,7 @@ jobs:
     timeout-minutes: 45
     outputs:
       version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
       signed: ${{ steps.sign-prep.outputs.signed }}
     steps:
       - name: Checkout
@@ -90,6 +91,7 @@ jobs:
             exit 1
           fi
           echo "version=$REQ" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "Building Hermes Agent fnOS v$REQ"
 
       - name: Prepare Linux native toolchain (glibc 2.31)
@@ -175,7 +177,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ needs.build-full-and-frontend.outputs.commit }}
 
       - name: Download prebuilt static dist-webapp
         uses: actions/download-artifact@v4
@@ -229,7 +231,7 @@ jobs:
 
   verify-slim:
     name: Test packaged runtime (${{ matrix.arch }})
-    needs: build-slim
+    needs: [build-full-and-frontend, build-slim]
     strategy:
       fail-fast: false
       matrix:
@@ -243,7 +245,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ needs.build-full-and-frontend.outputs.commit }}
       - uses: actions/download-artifact@v4
         with:
           name: fpk-slim-${{ matrix.arch }}
@@ -260,7 +262,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ needs.build-full-and-frontend.outputs.commit }}
 
       - name: Download all FPK artifacts
         uses: actions/download-artifact@v4
@@ -313,22 +315,14 @@ jobs:
           VERSION: ${{ needs.build-full-and-frontend.outputs.version }}
           OVERWRITE: ${{ inputs.overwrite }}
           BUILD_REF: ${{ inputs.ref }}
+          BRANCH_DISPATCH: ${{ github.event_name == 'workflow_dispatch' && github.workflow_ref == format('{0}/.github/workflows/release.yml@{1}', github.repository, github.ref) }}
+          BUILD_COMMIT: ${{ needs.build-full-and-frontend.outputs.commit }}
         run: |
           set -euo pipefail
           TAG="v${VERSION}"
-          # A scheduled retry builds a pinned commit. Never recreate a deleted tag
-          # from main or attach those artifacts to a tag moved during the build.
-          CREATE_ARGS=()
-          if [ -n "$BUILD_REF" ] || [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            git fetch --no-tags origin "refs/tags/$TAG"
-            if [ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$(git rev-parse HEAD)" ]; then
-              echo "Remote tag $TAG no longer matches the build commit." >&2
-              exit 1
-            fi
-            CREATE_ARGS+=(--verify-tag)
-          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             if [ "$OVERWRITE" = "true" ]; then
+              bash scripts/verify_release_tag.sh "$TAG" "$BUILD_COMMIT"
               echo "Release $TAG exists and overwrite=true; replacing assets and updating notes."
               gh release upload "$TAG" release-assets/* --clobber
               gh release edit "$TAG" \
@@ -339,7 +333,12 @@ jobs:
               exit 1
             fi
           else
-            gh release create "$TAG" release-assets/* "${CREATE_ARGS[@]}" \
+            TAG_ARGS=()
+            if [ -z "$BUILD_REF" ] && [[ "$GITHUB_REF" == refs/heads/* ]] && [ "$BRANCH_DISPATCH" = true ]; then
+              TAG_ARGS+=(--allow-create)
+            fi
+            bash scripts/verify_release_tag.sh "$TAG" "$BUILD_COMMIT" "${TAG_ARGS[@]}"
+            gh release create "$TAG" release-assets/* --verify-tag \
               --title "Hermes Agent fnOS ${TAG}" \
               --notes-file RELEASE_NOTES.md
           fi

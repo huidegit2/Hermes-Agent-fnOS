@@ -15,6 +15,7 @@ SUPERVISOR_PY="$APP_DIR/server/supervisor.py"
 
 STOP_REQUESTED=0
 CHILD_PID=""
+CHILD_GROUP=0
 
 log_msg() {
     printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
@@ -24,21 +25,25 @@ terminate_child() {
     if [ -z "$CHILD_PID" ]; then
         return 0
     fi
-    if ! kill -0 "$CHILD_PID" 2>/dev/null; then
-        return 0
+    if [ "$CHILD_GROUP" -eq 1 ]; then
+        kill -TERM -- "-$CHILD_PID" 2>/dev/null || kill -TERM "$CHILD_PID" 2>/dev/null || true
+    else
+        kill -TERM "$CHILD_PID" 2>/dev/null || true
     fi
-    # Prefer killing the entire process group created by setsid so leaked tool subprocesses exit cleanly.
-    kill -TERM -- "-$CHILD_PID" 2>/dev/null || kill -TERM "$CHILD_PID" 2>/dev/null || true
     local waited=0
     while kill -0 "$CHILD_PID" 2>/dev/null && [ "$waited" -lt 10 ]; do
         sleep 1
         waited=$((waited + 1))
     done
+    if [ "$CHILD_GROUP" -eq 1 ]; then
+        kill -KILL -- "-$CHILD_PID" 2>/dev/null || true
+    fi
     if kill -0 "$CHILD_PID" 2>/dev/null; then
-        kill -KILL -- "-$CHILD_PID" 2>/dev/null || kill -KILL "$CHILD_PID" 2>/dev/null || true
+        kill -KILL "$CHILD_PID" 2>/dev/null || true
     fi
     wait "$CHILD_PID" 2>/dev/null || true
     CHILD_PID=""
+    CHILD_GROUP=0
     rm -f "$CHILD_PID_FILE" 2>/dev/null || true
 }
 
@@ -74,14 +79,22 @@ while [ "$STOP_REQUESTED" -eq 0 ]; do
     runner=(/bin/bash -ec 'source "$1"; exec "$HERMES_BIN" gateway run --replace' gateway "$RUNTIME_ENV")
     if command -v setsid >/dev/null 2>&1; then
         runner=(setsid "${runner[@]}")
+    else
+        runner=(python3 -c 'import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' "${runner[@]}")
     fi
+    CHILD_GROUP=1
     (cd "$INSTALL_DIR" && exec "${runner[@]}") </dev/null &
     CHILD_PID=$!
     printf '%s\n' "$CHILD_PID" > "$CHILD_PID_FILE" 2>/dev/null || true
 
     wait "$CHILD_PID"
     RC=$?
+    if kill -TERM -- "-$CHILD_PID" 2>/dev/null; then
+        sleep 0.2
+        kill -KILL -- "-$CHILD_PID" 2>/dev/null || true
+    fi
     CHILD_PID=""
+    CHILD_GROUP=0
     rm -f "$CHILD_PID_FILE" 2>/dev/null || true
 
     if [ "$STOP_REQUESTED" -ne 0 ]; then

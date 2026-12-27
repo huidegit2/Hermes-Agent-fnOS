@@ -39,6 +39,88 @@ class FallbackTests(unittest.TestCase):
         self.assertFalse(hasattr(mod, "_fnos_native"))
 
 
+class WatchdogTests(unittest.TestCase):
+    def test_gateway_exit_and_stop_clean_group_but_keep_detached_updater(self):
+        modes = ['bash', 'bash without setsid'] + (['native'] if APP else [])
+        for mode in modes:
+            for stopping in (False, True):
+                with self.subTest(mode=mode, stopping=stopping), tempfile.TemporaryDirectory() as tmp:
+                    self.exercise_watchdog(Path(tmp), mode, stopping)
+
+    def exercise_watchdog(self, root, mode, stopping):
+        import signal
+
+        def alive(pid):
+            try:
+                return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z'
+            except FileNotFoundError:
+                return False
+
+        install = root / 'hermes-agent'
+        install.mkdir()
+        (root / 'server').mkdir()
+        (root / 'server/supervisor.py').write_text('pass\n')
+        (root / '.gateway-runtime.env').write_text('export HERMES_BIN=./gateway-test\n')
+        gateway = install / 'gateway-test'
+        gateway.write_text(f'#!{sys.executable}\n' + '''
+import os, signal, subprocess, sys, time
+from pathlib import Path
+
+same = subprocess.Popen([sys.executable, '-c', 'import signal, time; '
+    'from pathlib import Path; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+    'Path("tool-ready").touch(); time.sleep(60)'])
+detached = subprocess.Popen(['sleep', '60'], start_new_session=True)
+Path('pids.tmp').write_text(f'{same.pid} {detached.pid}')
+Path('pids.tmp').rename('pids')
+while not Path('tool-ready').exists():
+    time.sleep(0.01)
+if os.environ['TEST_STOP'] == 'true':
+    time.sleep(60)
+sys.exit(78)
+''')
+        gateway.chmod(0o755)
+        env = dict(os.environ, TRIM_PKGVAR=str(root), HERMES_APP_DIR=str(root),
+                   TEST_STOP=str(stopping).lower())
+        if mode == 'native':
+            cmd = [str(Path(APP).resolve() / 'runtime/bin/hermes-fnos')]
+        else:
+            cmd = ['/bin/bash', str(ROOT / 'app/scripts/watchdog.sh')]
+            if mode == 'bash without setsid':
+                bash_env = root / 'bash-env'
+                bash_env.write_text('command() { [[ "$*" == "-v setsid" ]] && return 1; builtin command "$@"; }\n')
+                env['BASH_ENV'] = str(bash_env)
+        p = subprocess.Popen(cmd, cwd=root, env=env, start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        pids = install / 'pids'
+        try:
+            deadline = time.monotonic() + 5
+            while not (install / 'tool-ready').exists() or not pids.exists():
+                self.assertIsNone(p.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
+            if stopping:
+                p.terminate()
+            self.assertEqual(p.wait(timeout=8), 0 if stopping else 78)
+            same, detached = map(int, pids.read_text().split())
+            deadline = time.monotonic() + 2
+            while alive(same) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(alive(same))
+            self.assertTrue(alive(detached))
+            self.assertFalse((root / 'gateway-child.pid').exists())
+        finally:
+            if p.poll() is None:
+                p.terminate()
+                p.wait(timeout=12)
+            if pids.exists():
+                for pid in map(int, pids.read_text().split()):
+                    if alive(pid):
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+
+
 @unittest.skipUnless(APP, "build native runtime and set FNOS_TEST_APP")
 class NativeTests(unittest.TestCase):
     def setUp(self):

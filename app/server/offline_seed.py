@@ -1,7 +1,8 @@
 """Stage a Full runtime separately. Never extract into an existing Hermes home."""
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -11,7 +12,7 @@ import shutil
 import tarfile
 import tempfile
 
-from deployment import extract_tar
+from deployment import atomic_text, extract_tar
 
 
 def install_id(var: Path) -> str:
@@ -117,7 +118,64 @@ def relocate_seed_paths(old_prefix: str, new_prefix: str, emit, old_install_id: 
     emit(f"路径适配完成（已修正 {patched_files} 个文件、{patched_links} 个符号链接）")
 
 
+_JOURNAL = '.seed-promotion.json'
+
+
+def _exists(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+@contextmanager
+def _promotion_lock(var: Path):
+    with (var / '.seed-promotion.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _rollback(var: Path, stage: Path, backup: Path, paths: list[str]) -> None:
+    for relative in reversed(paths):
+        source, target, old = stage / relative, var / relative, backup / relative
+        # Source existed when the journal was written. Its absence means the
+        # new entry reached the live path, even if interrupted just after rename.
+        if not _exists(source):
+            target.rename(source)
+        if _exists(old):
+            if _exists(target):
+                raise RuntimeError(f'无法恢复离线安装备份，目标已存在：{target}')
+            old.rename(target)
+    (var / _JOURNAL).unlink()
+    shutil.rmtree(backup, ignore_errors=True)
+
+
+def recover(var: Path, emit) -> None:
+    with _promotion_lock(var):
+        try:
+            plan = json.loads((var / _JOURNAL).read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return
+        stage, backup = var / plan['stage'], var / plan['backup']
+        if (stage.parent != var or not stage.is_dir() or stage.is_symlink()
+                or backup.parent != var or not backup.name.startswith('hermes-runtime.backup-')
+                or not backup.is_dir() or backup.is_symlink()):
+            raise RuntimeError('离线安装恢复目录无效，请检查应用数据目录。')
+        for relative in plan['paths']:
+            path = Path(relative)
+            if path.is_absolute() or not path.parts or '..' in path.parts:
+                raise RuntimeError('离线安装恢复路径无效。')
+        _rollback(var, stage, backup, plan['paths'])
+        if stage.name.startswith('.seed-stage-'):
+            shutil.rmtree(stage, ignore_errors=True)
+        emit('已恢复中断的离线安装。')
+
+
 def _promote(stage: Path, var: Path, validate, emit) -> None:
+    with _promotion_lock(var):
+        if (var / _JOURNAL).exists():
+            raise RuntimeError('请先恢复中断的离线安装。')
+        _promote_locked(stage, var, validate, emit)
+
+
+def _promote_locked(stage: Path, var: Path, validate, emit) -> None:
     # Only replace the runtime for this checkout. Repair must not reintroduce
     # deleted skills or replace any of the user's defaults.
     home = var / 'home'
@@ -134,42 +192,45 @@ def _promote(stage: Path, var: Path, validate, emit) -> None:
     if fresh:
         paths.extend('home/' + name for name in ('skills', 'plugins', 'runtime', 'SOUL.md')
                      if (stage / 'home' / name).exists())
-    # Keep the previous runtime outside the disposable staging directory even
-    # if rollback is interrupted. Renames on this volume do not copy gigabytes.
+    if stage.parent != var:
+        raise RuntimeError('离线安装暂存目录必须位于应用数据目录内。')
+    for relative in paths:
+        source, target = stage / relative, var / relative
+        if not _exists(source):
+            raise RuntimeError(f'离线包缺少 {relative}')
+        if target.is_symlink() or target.parent.resolve() != var.resolve() / Path(relative).parent:
+            raise RuntimeError(f'运行时目录指向其他位置，已中止替换：{target}')
+        target.parent.mkdir(parents=True, exist_ok=True)
+
     backup = Path(tempfile.mkdtemp(prefix='hermes-runtime.backup-', dir=var))
+    journal = var / _JOURNAL
+    atomic_text(journal, json.dumps({'stage': stage.name, 'backup': backup.name, 'paths': paths}))
     saved = False
-    committed = False
     try:
-        with ExitStack() as rollback:
-            for relative in paths:
-                source, target = stage / relative, var / relative
-                if target.is_symlink() or target.parent.resolve() != var.resolve() / Path(relative).parent:
-                    raise RuntimeError(f'运行时目录指向其他位置，已中止替换：{target}')
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if target.exists():
-                    old = backup / relative
-                    old.parent.mkdir(parents=True, exist_ok=True)
-                    target.rename(old)
-                    rollback.callback(old.rename, target)
-                    saved = True
-                source.rename(target)
-                rollback.callback(target.rename, source)
-            validate()
-            rollback.pop_all()
-            committed = True
-    finally:
-        if saved and committed:
-            emit(f'原运行环境备份目录：{backup}')
-        elif not saved:
-            backup.rmdir()
-        else:
-            emit(f'运行环境切换失败，已尝试回滚，请检查备份目录：{backup}')
+        for relative in paths:
+            source, target = stage / relative, var / relative
+            if target.exists():
+                old = backup / relative
+                old.parent.mkdir(parents=True, exist_ok=True)
+                target.rename(old)
+                saved = True
+            source.rename(target)
+        validate()
+    except BaseException:
+        _rollback(var, stage, backup, paths)
+        raise
+    journal.unlink()
+    if saved:
+        emit(f'原运行环境备份目录：{backup}')
+    else:
+        backup.rmdir()
 
 
 def deploy(archive: Path, var: Path, state, extract, validate) -> None:
     state.set_step(0, f'正在解压离线预装包 ({archive.name})，无需联网...')
-    with tempfile.TemporaryDirectory(dir=var, prefix='.seed-stage-') as temp:
-        stage = Path(temp)
+    temp = tempfile.mkdtemp(dir=var, prefix='.seed-stage-')
+    stage = Path(temp)
+    try:
         if archive.name.endswith('.xz') and shutil.which('tar') and shutil.which('xz'):
             extract(['tar', '-xJf', str(archive), '-C', temp])
         else:
@@ -187,6 +248,9 @@ def deploy(archive: Path, var: Path, state, extract, validate) -> None:
                 raise RuntimeError(f'离线包缺少 {name}')
         state.set_step(2, '正在切换运行环境，保留现有用户数据...')
         _promote(stage, var, validate, state.emit)
+    finally:
+        if not (var / _JOURNAL).exists():
+            shutil.rmtree(stage, ignore_errors=True)
     state.emit('离线预装环境部署并自检通过！')
 
 

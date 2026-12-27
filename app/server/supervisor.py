@@ -17,6 +17,7 @@ import hashlib
 from http.cookies import SimpleCookie
 import http.server
 import json
+import lzma
 import os
 from pathlib import Path
 import platform
@@ -54,6 +55,7 @@ TMP_DIR = VAR_DIR / "tmp"
 CONFIG_ENV = VAR_DIR / "fnos.env"
 PENDING_PASS_FILE = VAR_DIR / ".pending_password"
 TRIGGER_UPDATE_FILE = VAR_DIR / ".trigger_update"
+BOOTSTRAP_PENDING_FILE = VAR_DIR / ".bootstrap-pending"
 DEFAULTS_APPLIED_FILE = VAR_DIR / ".fnos_defaults_applied"
 PORTAL_ACTIVE_FILE = VAR_DIR / ".portal_active"
 RUNTIME_ENV_FILE = VAR_DIR / ".gateway-runtime.env"
@@ -198,48 +200,60 @@ def hermes_bin() -> Path:
     return INSTALL_DIR / ".hermes" / "bin" / "hermes"
 
 
+def renderer_source_hash() -> str | None:
+    return webapp_dist.source_hash(INSTALL_DIR, RUNTIME_DIR, APP_DIR / 'runtime/lib')
+
+
 def resolve_active_webapp_dist() -> Path | None:
     if not hermes_bin().is_file():
         return None
-    expected = webapp_dist.source_hash(INSTALL_DIR, RUNTIME_DIR, APP_DIR / 'runtime/lib')
+    expected = renderer_source_hash()
     checkout = INSTALL_DIR / 'apps/desktop/dist-webapp'
-    candidates = (PACKAGED_WEBAPP_DIR, checkout) if expected else (checkout,)
-    for candidate in candidates:
-        if webapp_dist.compatible(candidate, expected):
-            return candidate
+    if webapp_dist.compatible(PACKAGED_WEBAPP_DIR, expected, published=True):
+        return PACKAGED_WEBAPP_DIR
+    if webapp_dist.compatible(checkout, expected):
+        return checkout
     return None
 
 
-def install_bundled_webapp_dist(emit) -> bool:
+def publish_available_webapp(emit) -> Path | None:
     active = resolve_active_webapp_dist()
-    if active:
-        return True
+    if active == PACKAGED_WEBAPP_DIR:
+        return active
+    if active is not None:
+        if webapp_dist.stage_renderer(active, PACKAGED_WEBAPP_DIR, renderer_source_hash(), emit):
+            return PACKAGED_WEBAPP_DIR
     archive = WEBAPP_DIST_ARCHIVE if WEBAPP_DIST_ARCHIVE.is_file() else find_full_seed_archive()
     if not archive:
-        return False
-    expected = webapp_dist.source_hash(INSTALL_DIR, RUNTIME_DIR, APP_DIR / 'runtime/lib')
+        return None
+    expected = renderer_source_hash()
     if not expected:
         emit('无法核对当前源码与随包前端，跳过替换。')
-        return False
+        return None
     try:
-        return webapp_dist.stage_renderer(archive, PACKAGED_WEBAPP_DIR, expected, emit,
-                                         full=archive != WEBAPP_DIST_ARCHIVE)
-    except (OSError, tarfile.TarError, EOFError) as exc:
+        if webapp_dist.stage_renderer(archive, PACKAGED_WEBAPP_DIR, expected, emit,
+                                     full=archive != WEBAPP_DIST_ARCHIVE):
+            return PACKAGED_WEBAPP_DIR
+    except (tarfile.TarError, EOFError, lzma.LZMAError) as exc:
+        emit(f'随包前端归档无法读取，已保留旧目录：{exc}')
+    except OSError as exc:
         raise RuntimeError(f'前端装配失败，已保留旧目录，请检查安装包和磁盘空间。{exc}') from exc
+    return None
 
 
 def ensure_renderer(env, emit) -> Path:
-    if not install_bundled_webapp_dist(emit):
+    active = publish_available_webapp(emit)
+    if active is None:
         emit('没有与当前源码匹配的预编译前端，正在调用上游构建 Webapp…')
         build_env = dict(env)
         build_env.pop('HERMES_WEBAPP_DIST', None)
         rc = run_logged_cmd([str(hermes_bin()), 'webapp', '--build-only'], build_env, emit, cwd=INSTALL_DIR)
         if rc:
             raise RuntimeError(f'Webapp 构建失败 (exit {rc})，请检查网络和可用内存，或安装匹配的 FPK。')
-    active = resolve_active_webapp_dist()
-    if not active:
-        raise RuntimeError('未找到与当前源码匹配的完整 Webapp，请检查构建日志。')
-    patch_webapp_notranslate(active)
+        checkout = INSTALL_DIR / 'apps/desktop/dist-webapp'
+        if not webapp_dist.stage_renderer(checkout, PACKAGED_WEBAPP_DIR, renderer_source_hash(), emit):
+            raise RuntimeError('未找到与当前源码匹配的完整 Webapp，请检查构建日志。')
+        active = PACKAGED_WEBAPP_DIR
     env['HERMES_WEBAPP_DIST'] = str(active)
     return active
 
@@ -439,8 +453,12 @@ def extract_full_seed(env: dict[str, str], settings: dict[str, str], state: Port
 
     def validate():
         webapp_dist.source_hash.cache_clear()
-        if not is_hermes_cli_installed(env) or not webapp_dist_ready():
+        if not is_hermes_cli_installed(env) or not webapp_dist.compatible(
+            INSTALL_DIR / 'apps/desktop/dist-webapp', renderer_source_hash()
+        ):
             raise RuntimeError('离线运行时或 Webapp 本地自检失败，请检查安装包。')
+        if _SHUTDOWN.is_set():
+            raise RuntimeError('应用正在停止，已中止离线安装。')
 
     offline_seed.deploy(archive, VAR_DIR, state, extract, validate)
     offline_seed.initialize_home(HERMES_HOME, INSTALL_DIR)
@@ -466,7 +484,7 @@ def preserve_stale_install(emit) -> None:
 
 
 def run_online_bootstrap(env: dict[str, str], settings: dict[str, str], state: PortalState) -> None:
-    if is_hermes_cli_installed(env):
+    if not BOOTSTRAP_PENDING_FILE.is_file() and is_hermes_cli_installed(env):
         state.set_step(3, '核心环境已就绪，仅修复 Webapp 前端…')
         return
 
@@ -500,6 +518,7 @@ def run_online_bootstrap(env: dict[str, str], settings: dict[str, str], state: P
         install_env.pop("UV_INDEX_URL", None)
         install_env.pop("PIP_INDEX_URL", None)
 
+    BOOTSTRAP_PENDING_FILE.touch()
     rc = run_logged_cmd(
         [
             "bash",
@@ -522,6 +541,7 @@ def run_online_bootstrap(env: dict[str, str], settings: dict[str, str], state: P
     if rc != 0:
         raise RuntimeError(f"官方引导安装失败 (exit {rc})。如为国内网络问题，请选择可信下载镜像或填写 HTTP 代理后重试。")
 
+    BOOTSTRAP_PENDING_FILE.unlink()
     webapp_dist.source_hash.cache_clear()
     state.set_step(3, '正在核对 Webapp 前端与上游版本…')
 
@@ -611,8 +631,7 @@ def install_venv_hooks(emit) -> None:
 
 
 def finalize_configuration(env: dict[str, str], settings: dict[str, str], emit) -> None:
-    active_dist = ensure_renderer(env, emit)
-    precompress_webapp_dist(active_dist, emit)
+    ensure_renderer(env, emit)
     ensure_workspace_link(emit)
     install_venv_hooks(emit)
     patch_webapp_config(env, settings, emit)
@@ -898,6 +917,8 @@ def run_portal_task(mode: str, port: int) -> bool:
         while not _SHUTDOWN.is_set():
             settings = current_settings()
             try:
+                if mode == 'seed':
+                    offline_seed.recover(VAR_DIR, state.emit)
                 env = build_subprocess_env(settings, renderer=False)
                 if mode == "seed":
                     if not is_hermes_cli_installed(env):
@@ -991,10 +1012,13 @@ def main() -> int:
     wait_for_update_lock_clear()
     if _SHUTDOWN.is_set():
         return 0
+    offline_seed.recover(VAR_DIR, log_line)
     settings = current_settings()
     env = build_subprocess_env(settings, renderer=False)
     mode = None
-    if not is_hermes_cli_installed(env):
+    if BOOTSTRAP_PENDING_FILE.is_file():
+        mode = 'bootstrap'
+    elif not is_hermes_cli_installed(env):
         mode = 'seed' if find_full_seed_archive() else 'bootstrap'
     elif TRIGGER_UPDATE_FILE.is_file():
         mode = 'update'

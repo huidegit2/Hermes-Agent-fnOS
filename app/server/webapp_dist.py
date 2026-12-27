@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import gzip
+import hashlib
 from html.parser import HTMLParser
 import json
 import os
@@ -285,15 +286,69 @@ class _EntryAssets(HTMLParser):
             self.scripts.add(name)
 
 
-def compatible(dist: Path, expected: str | None) -> bool:
-    if not (dist / 'index.html').is_file() or (dist / '.hermes-stale').exists():
+_PUBLISHED_RECEIPT = '.fnos-webapp.json'
+_PUBLISHED_SCHEMA = 1  # Bump when the fnOS HTML or compression recipe changes.
+_BUILD_RECEIPT = 'hermes-build.json'
+
+
+def output_hash(dist: Path, *, published: bool = False) -> str:
+    """Match upstream freshness.mjs for raw Webapp output. Cover every served byte."""
+    digest = hashlib.sha256()
+
+    def walk(directory: Path):
+        # JavaScript sorts paths by UTF-16 code units.
+        for path in sorted(directory.iterdir(), key=lambda p: p.name.encode('utf-16-be')):
+            relative = path.relative_to(dist)
+            name = relative.as_posix()
+            if published:
+                if name == _PUBLISHED_RECEIPT:
+                    continue
+            elif (name in {_BUILD_RECEIPT, '.hermes-product', '.hermes-stale'}
+                  or path.name in {'.DS_Store', '.localized', 'Thumbs.db', 'Desktop.ini'}
+                  or path.name.startswith('._')):
+                continue
+            if path.is_symlink():
+                raise ValueError(f'Unexpected symlink in Webapp output: {name}')
+            digest.update(name.encode('utf-8') + b'\0')
+            if path.is_dir():
+                digest.update(b'directory\0')
+                walk(path)
+            elif path.is_file():
+                if not published and ('node_modules' in relative.parts or name.startswith('native/')):
+                    digest.update(b'file')
+                else:
+                    with path.open('rb') as stream:
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                            digest.update(chunk)
+                digest.update(b'\0')
+            else:
+                raise ValueError(f'Unexpected file type in Webapp output: {name}')
+
+    if dist.is_symlink():
+        raise ValueError(f'Unexpected symlink in Webapp output: {dist}')
+    walk(dist)
+    return digest.hexdigest()
+
+
+def compatible(dist: Path, expected: str | None, *, published: bool = False) -> bool:
+    if not expected or not (dist / 'index.html').is_file() or (dist / '.hermes-stale').exists():
         return False
     try:
-        receipt = dist / 'hermes-build.json'
-        if expected is not None or receipt.exists():
-            info = json.loads(receipt.read_text(encoding='utf-8'))
-            if info['product'] != 'webapp' or info['inputs']['sourceHash'] != expected:
+        receipt = dist / _BUILD_RECEIPT
+        if receipt.is_symlink():
+            return False
+        info = json.loads(receipt.read_text(encoding='utf-8'))
+        if info['schema'] != 1 or info['product'] != 'webapp' or info['inputs']['sourceHash'] != expected:
+            return False
+        if published:
+            manifest = dist / _PUBLISHED_RECEIPT
+            if manifest.is_symlink():
                 return False
+            info = json.loads(manifest.read_text(encoding='utf-8'))
+            if info['schema'] != _PUBLISHED_SCHEMA:
+                return False
+        if info['outputHash'] != output_hash(dist, published=published):
+            return False
         html = (dist / 'index.html').read_text(encoding='utf-8')
         assets = _EntryAssets()
         assets.feed(html)
@@ -302,41 +357,52 @@ def compatible(dist: Path, expected: str | None) -> bool:
             return False
         for name in assets.resources:
             path = dist / name
-            if '..' in Path(name).parts or path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            if not name or Path(name).is_absolute() or '..' in Path(name).parts or path.is_symlink() or not path.is_file() or not path.stat().st_size:
                 return False
         return True
     except (OSError, KeyError, TypeError, ValueError):
         return False
 
 
-def stage_renderer(archive: Path, dest: Path, expected: str | None, emit, *, full: bool = False) -> bool:
-    """Publish a validated directory together with its stamp or restore the old pair."""
+def stage_renderer(source: Path, dest: Path, expected: str | None, emit, *, full: bool = False) -> bool:
+    """Validate raw compiler output before patching and publishing a separate copy."""
     parent = dest.parent
     parent.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=parent.parent, prefix='.webapp-') as tmp:
         work = Path(tmp)
         new = work / 'new'
         new.mkdir()
-        if full:
+        if source.is_dir():
+            if source.is_symlink():
+                return False
+            shutil.copytree(source, new / dest.name, symlinks=True)
+        elif full:
             # Only the renderer is needed. Never install a second runtime to repair it.
             prefix = 'hermes-agent/apps/desktop/dist-webapp'
-            with tarfile.open(archive, 'r|*') as tf:
+            with tarfile.open(source, 'r|*') as tf:
                 for entry in tf:
-                    if entry.name.startswith(prefix + '/') and entry.isfile():
-                        name = Path(entry.name).relative_to(prefix)
-                        if '..' in name.parts:
-                            raise RuntimeError('无效的前端资源路径')
-                        entry.name = str(Path('dist-webapp') / name)
-                        tf.extract(entry, path=new, **({'filter': 'data'} if hasattr(tarfile, 'data_filter') else {}))
+                    tf.members.clear()
+                    archive_name = entry.name.removeprefix('./')
+                    if archive_name != prefix and not archive_name.startswith(prefix + '/'):
+                        continue
+                    name = Path(archive_name).relative_to(prefix)
+                    if '..' in name.parts or not (entry.isfile() or entry.isdir()):
+                        raise RuntimeError('无效的前端资源路径或文件类型')
+                    entry.name = str(Path(dest.name) / name)
+                    tf.extract(entry, path=new, **({'filter': 'data'} if hasattr(tarfile, 'data_filter') else {}))
         else:
-            with tarfile.open(archive, 'r:gz') as tf:
+            with tarfile.open(source, 'r:gz') as tf:
                 extract_tar(tf, new, static=True)
         dist = new / dest.name
-        if not compatible(dist, expected):
-            emit('随包前端与当前源码不一致或资源不完整，保留现有目录。')
+        # An archive or checkout must never supply our local publication stamp.
+        if os.path.lexists(dist / _PUBLISHED_RECEIPT) or not compatible(dist, expected):
+            emit('Webapp 与当前源码不一致或资源不完整，保留现有目录。')
             return False
         patch_webapp_notranslate(dist)
-        (new / '.archive-stamp').write_text((expected or 'legacy') + '\n', encoding='utf-8')
+        precompress_webapp_dist(dist, emit)
+        (dist / _PUBLISHED_RECEIPT).write_text(json.dumps({
+            'schema': _PUBLISHED_SCHEMA, 'outputHash': output_hash(dist, published=True),
+        }) + '\n', encoding='utf-8')
         # Keep the old copy out of temporary cleanup if restoring its name also fails.
         old = parent.parent / (work.name + '.previous')
         if parent.exists():
@@ -349,5 +415,5 @@ def stage_renderer(archive: Path, dest: Path, expected: str | None, emit, *, ful
             raise
         if old.exists():
             shutil.rmtree(old, ignore_errors=True)
-    emit('已装配与当前源码匹配的预编译 Webapp。')
+    emit('已发布与当前源码匹配的 Webapp。')
     return True

@@ -116,16 +116,16 @@ jobs:
           git add manifest CHANGELOG.md README.md build.sh fnpack.json app/server/ app/scripts/install.sh app/scripts/watchdog.sh app/runtime/lowmem/ tests/ assets/ ICON.PNG ICON_256.PNG app/ui/images/ UPSTREAM_LICENSE wizard/ cmd/ .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/sync-upstream.yml scripts/ docs/
           if ! git diff --cached --quiet; then
             git commit -m "chore: sync upstream Hermes Agent ${TAG}"
-            git push origin main
           fi
+          TAG_REF="refs/tags/${TAG}"
           if [ "$FORCE_SYNC" = "true" ]; then
             git tag -f "$TAG"
-            git push --force origin "refs/tags/${TAG}"
+            TAG_REF="+$TAG_REF"
           else
             git tag "$TAG"
-            git push origin "refs/tags/${TAG}"
           fi
-          echo "ref=refs/tags/${TAG}" >> "$GITHUB_OUTPUT"
+          git push --atomic origin HEAD:refs/heads/main "$TAG_REF"
+          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   release:
     needs: sync

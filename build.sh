@@ -60,6 +60,23 @@ for required in manifest config/privilege config/resource app/ui/config \
     [ -e "$required" ] || { echo "缺少打包必需项: $required" >&2; exit 1; }
 done
 
+SEED_TAR=""
+GENERATE_SEED=0
+if [ "$MODE" = full ]; then
+    SEED_TAR="${HERMES_SEED_TAR:-$CACHE_ROOT/hermes-seed-${VERSION}-${OUT_SUFFIX}.tar.xz}"
+    if [ -f "$SEED_TAR" ]; then
+        python3 scripts/validate_seed.py "$SEED_TAR" "$VERSION" "$OUT_SUFFIX"
+    elif [ -n "${HERMES_SEED_TAR:-}" ]; then
+        echo "HERMES_SEED_TAR 指定的文件不存在：$SEED_TAR" >&2
+        exit 1
+    elif [ "$PLATFORM" != x86 ] || [ "$(uname -m)" != x86_64 ]; then
+        echo "自动生成 Full 种子需要 x86_64 主机和 x86 目标。请用 HERMES_SEED_TAR 指定匹配的种子。" >&2
+        exit 1
+    else
+        GENERATE_SEED=1
+    fi
+fi
+
 echo "==> [2/6] 准备内置 uv ${UV_VERSION} (${UV_ARCH})..."
 UV_CACHE_DIR="$CACHE_ROOT/uv-${UV_VERSION}-${UV_ARCH}"
 if [ ! -x "$UV_CACHE_DIR/uv" ]; then
@@ -86,17 +103,12 @@ if [ ! -x "$UV_CACHE_DIR/uv" ]; then
     rm -rf "$TMP_UV"
 fi
 
-SEED_TAR=""
 WEBAPP_TAR=""
 if [ "$MODE" = "full" ]; then
-    if [ "$PLATFORM" != "x86" ] && [ -z "${HERMES_SEED_TAR:-}" ]; then
-        echo "错误: full 模式在 x86_64 主机上仅可直接构建 x86 离线种子；构建 arm64 full 包请在 arm64 主机运行或传入 HERMES_SEED_TAR。" >&2
-        exit 1
-    fi
     echo "==> [3/6] 准备 Full 离线预装种子包 (.tar.xz)..."
-    SEED_TAR="${HERMES_SEED_TAR:-$CACHE_ROOT/hermes-seed-${VERSION}-${OUT_SUFFIX}.tar.xz}"
-    if [ ! -f "$SEED_TAR" ]; then
+    if [ "$GENERATE_SEED" = 1 ]; then
         UV_VERSION="$UV_VERSION" bash "$ROOT/scripts/build_seed.sh" "$SEED_TAR" "$VERSION"
+        python3 scripts/validate_seed.py "$SEED_TAR" "$VERSION" "$OUT_SUFFIX"
     else
         echo "    复用已有离线种子包: $SEED_TAR ($(du -h "$SEED_TAR" | awk '{print $1}'))"
     fi

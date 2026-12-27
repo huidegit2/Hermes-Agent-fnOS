@@ -122,6 +122,8 @@ bash scripts/test_slim_fpk.sh dist/com.hermes.agent-slim-x86_64.fpk
 
 要验证 ARM64 包，将它和同一提交的源码放到 ARM64 Linux 主机上，在仓库根目录运行 `bash scripts/test_slim_fpk.sh dist/com.hermes.agent-slim-arm64.fpk`。交叉编译成功后仍需在目标架构加载扩展并运行守护进程。
 
+Full 打包会先流式读取种子归档，并核对封装版本、目标架构、重定位信息、启动器权限及运行时文件。显式传入 `HERMES_SEED_TAR` 时文件必须存在且元数据匹配。x86_64 构建机只自动生成 x86_64 Full 种子，ARM64 可使用对应且已验证的归档。运行 `python3 -m unittest discover -s tests -p 'test_release.py' -v` 可验证这些拒绝条件以及本地 Git 标签恢复流程。
+
 默认缓存位于 `$HOME/.cache/hermes-fnos-build`，可在构建前导出 `HERMES_BUILD_CACHE` 指向其他目录。`build.sh` 会复用已有的 `hermes-seed-<版本>-x86_64.tar.xz`。如果只有种子而缺少 `webapp-dist-<版本>.tar.gz`，请换用空缓存重新构建 Full，或通过 `HERMES_WEBAPP_TAR` 指定同版本的静态前端归档。缺少该归档时，本地 Slim 构建仍可完成，但包内前端检查会失败。
 
 仅在需要修复换行或执行权限时运行 `python3 scripts/fix_lf.py`。此命令会改写工作区文件，运行后请检查差异。
@@ -167,4 +169,8 @@ FNPACK_CERT=/path/to/developer.crt \
 
 构建新种子时检查缓存源码与标签是否一致。运行时使用托管 Node 执行上游 `freshness.mjs`，核对 `hermes-build.json` 中的 `inputs.sourceHash`，并检查入口文件及其引用的资源。摘要只在当前准备进程内缓存，更新或切换运行时后重新计算。若无匹配的预编译前端，启动器会尝试调用 `hermes webapp --build-only`。
 
-定时同步会检查当前 manifest 对应的远端标签和 Release。若已有标签但缺少 Release 和索引记录，复用原提交重新构建。若只有索引缺失，先按发布清单验证两个 Slim 包，再写入 FnDepot。已有索引却缺少 Release、草稿、预发布或资产不全时保留现场，请按工作流警告人工核查。
+启动器先按上游清单验证原始 Webapp 产物的完整目录摘要，再用独立副本加入 fnOS 页面改动和 gzip 文件。完成修改后记录发布目录的完整摘要。旧版目录缺少完整校验清单时，启动器会用校验通过的 FPK 归档重新发布，或在没有可用归档时尝试重建。
+
+上游同步用一次原子推送更新 `main` 和版本标签。手动开启强制同步只允许替换标签，`main` 仍须快进。Full、Slim、产物验证和发布均检出同一个构建提交。新建 Release 或覆盖现有资产前，会核对远端标签是否指向该提交。只有直接从分支手动触发的新发布可以为本次构建创建缺失标签。
+
+定时同步会检查当前 manifest 对应的远端标签和 Release。若已有标签但缺少 Release 和索引记录，复用原提交重新构建。若只有索引缺失，先按发布清单验证两个 Slim 包，再写入 FnDepot。历史标签缺失时，工作流会警告并保留现场，请人工核实原始构建提交。已有索引却缺少 Release，或者 Release 处于草稿、预发布状态或资产不全时，也需要人工核查。

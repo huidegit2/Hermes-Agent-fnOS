@@ -89,6 +89,7 @@ class TestHermesFnOSPackaging(unittest.TestCase):
         sup = load_supervisor()
         with tempfile.TemporaryDirectory() as td:
             sup.VAR_DIR = Path(td)
+            sup.BOOTSTRAP_PENDING_FILE = sup.VAR_DIR / '.bootstrap-pending'
             sup.INSTALL_DIR = sup.VAR_DIR / "hermes-agent"
             sup.INSTALL_DIR.mkdir()
             state = sup.PortalState("bootstrap")
@@ -260,7 +261,8 @@ class TestHermesFnOSPackaging(unittest.TestCase):
             (fake_dist / 'assets').mkdir()
             (fake_dist / 'assets/app.js').write_text('ok')
             (fake_dist / 'hermes-build.json').write_text(json.dumps({
-                'product': 'webapp', 'inputs': {'sourceHash': 'a' * 64},
+                'schema': 1, 'product': 'webapp', 'inputs': {'sourceHash': 'a' * 64},
+                'outputHash': sup.webapp_dist.output_hash(fake_dist),
             }))
             sup.hermes_bin().parent.mkdir(parents=True, exist_ok=True)
             sup.hermes_bin().touch()
@@ -271,7 +273,7 @@ class TestHermesFnOSPackaging(unittest.TestCase):
             with _tf.open(fake_tar, "w:gz") as tf:
                 tf.add(fake_dist, arcname="dist-webapp")
             sup.WEBAPP_DIST_ARCHIVE = fake_tar
-            self.assertTrue(sup.install_bundled_webapp_dist(lambda _m: None))
+            self.assertEqual(sup.publish_available_webapp(lambda _m: None), sup.PACKAGED_WEBAPP_DIR)
             self.assertTrue(sup.webapp_dist_ready())
             patched_html = (sup.PACKAGED_WEBAPP_DIR / "index.html").read_text(encoding="utf-8")
             self.assertIn('name="google" content="notranslate"', patched_html)

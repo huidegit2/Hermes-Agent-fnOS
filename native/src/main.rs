@@ -48,7 +48,17 @@ impl Shutdown {
                 unsafe { libc::killpg(pid, libc::SIGKILL); }
                 match waited { Ok(status) => status, Err(_) => child.wait().await }.map(|_| None)
             }
-            status = child.wait() => status.map(|s| Some(s.code().unwrap_or(1))),
+            status = child.wait() => {
+                if pidfile.is_some() {
+                    // The leader can exit while tools still belong to its group.
+                    // Updaters in a separate session are outside this group.
+                    if unsafe { libc::killpg(pid, libc::SIGTERM) } == 0 {
+                        sleep(Duration::from_millis(200)).await;
+                        unsafe { libc::killpg(pid, libc::SIGKILL); }
+                    }
+                }
+                status.map(|s| Some(s.code().unwrap_or(1)))
+            },
         };
         if let Some(path) = pidfile {
             let _ = fs::remove_file(path);

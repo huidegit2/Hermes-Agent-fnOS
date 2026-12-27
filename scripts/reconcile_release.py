@@ -35,7 +35,8 @@ def pushed_commit(version: str) -> str | None:
     if refs.get("refs/heads/main") != output("git", "rev-parse", "HEAD"):
         raise RuntimeError("main changed since checkout. Retry with the current main commit.")
     if ref not in refs:
-        print(f"No pushed v{version} tag to recover.")
+        print(f"::warning::main declares v{version}, but {ref} is missing on origin. "
+              "If a sync push was interrupted, verify the intended release commit and restore its tag before retrying.")
         return None
     commit = refs.get(ref + "^{}", refs[ref])
     ancestor = subprocess.run(["git", "merge-base", "--is-ancestor", commit, "HEAD"], cwd=ROOT)
