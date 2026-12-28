@@ -1,5 +1,11 @@
 # 更新日志 (CHANGELOG)
 
+## [1.1.2] - 2026-12-28
+
+- 自动同步上游 [NousResearch/hermes-agent v1.1.2](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.2)
+- 同步上游官方 `install.sh`、图标资源与 `pm/lock.json` 中的 `uv` 版本校验值
+- 自动预编译跨平台静态 Webapp 前端与 `x86_64` 离线种子并发布双架构 `.fpk`
+
 ## [1.1.1-2] - 2026-12-27
 
 本次飞牛封装修订沿用上游 [Hermes Agent v1.1.1](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.1)（[源码提交 4f19896](https://github.com/NousResearch/hermes-agent/commit/4f19896848cf7d09d934ec99c12f1c2e6c7de6ec)）。已核对上游安装脚本、图标、许可证和两种架构的 uv 0.13.5 校验值。
