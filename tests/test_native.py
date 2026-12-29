@@ -39,6 +39,7 @@ class FallbackTests(unittest.TestCase):
         self.assertFalse(hasattr(mod, "_fnos_native"))
 
 
+@unittest.skipUnless(sys.platform.startswith('linux'), 'watchdog process checks require Linux /proc')
 class WatchdogTests(unittest.TestCase):
     def test_gateway_exit_and_stop_clean_group_but_keep_detached_updater(self):
         modes = ['bash', 'bash without setsid'] + (['native'] if APP else [])

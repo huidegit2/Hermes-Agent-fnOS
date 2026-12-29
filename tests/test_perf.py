@@ -324,7 +324,7 @@ class MutationObserver {
             self.assertNotIn("/fonts/MonaSans.ttf", backend_calls)
 
             # 1c. Hot asset memory LRU hit avoids re-opening disk after first read
-            gz_js = assets / "main-123.js.gz"
+            gz_js = (assets / "main-123.js.gz").resolve()
             st_js = gz_js.stat()
             self.assertIsNotNone(mw._asset_cache.get(gz_js, st_js.st_mtime_ns, st_js.st_size))
 

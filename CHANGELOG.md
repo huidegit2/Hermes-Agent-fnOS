@@ -1,5 +1,14 @@
 # 更新日志 (CHANGELOG)
 
+## [1.1.2-1] - 未发布
+
+本次飞牛封装修订沿用上游 [Hermes Agent v1.1.2](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.2)。
+
+- 未完成的 Slim 安装改用 Full 时优先恢复离线环境。解压前记录暂存目录，中断后先回滚未完成的切换，再回收本次解压文件。
+- 托管 Node 缺失时进入修复页。Full 可从种子单独恢复相同版本的 Node，Slim 重新运行在线引导。自检超时会保留原环境。
+- 配置向导可单独修改管理员账号并保留密码。更新命令成功后即清除一次性标记，前端重试不再重复上游更新。
+- 修正新装及旧版 Full 的 uv Python 链接。发布流程直接验证最终 Full FPK，按实际文件大小生成说明。
+
 ## [1.1.2] - 2026-12-28
 
 - 自动同步上游 [NousResearch/hermes-agent v1.1.2](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.2)

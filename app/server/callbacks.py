@@ -93,22 +93,28 @@ def desktop_config(path: Path, port: str) -> str | None:
     return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
 
 
-def saved_port(path: Path) -> str | None:
+def saved_value(path: Path, name: str) -> str | None:
     if file_mode(path) is None:
         return None
-    # Only read HERMES_PORT. Never execute the contents of fnos.env.
+    # Only parse the requested setting. Never execute fnos.env.
     for line in path.read_text(encoding="utf-8").splitlines():
         key, sep, value = line.partition("=")
-        if sep and key.strip() == "HERMES_PORT":
+        if sep and key.strip() == name:
             try:
                 parts = shlex.split(value, comments=True)
             except ValueError as exc:
-                raise ValueError("无法读取 fnos.env 中的 Web 端口") from exc
-            port = parts[0] if len(parts) == 1 else ""
-            if re.fullmatch(r"[1-9][0-9]{3,4}", port) and 1024 <= int(port) <= 65535:
-                return port
-            raise ValueError("fnos.env 中的 Web 端口无效")
+                raise ValueError(f"无法读取 fnos.env 中的 {name}") from exc
+            if len(parts) != 1:
+                raise ValueError(f"fnos.env 中的 {name} 无效")
+            return parts[0]
     return None
+
+
+def saved_port(path: Path) -> str | None:
+    port = saved_value(path, "HERMES_PORT")
+    if port is not None and not (re.fullmatch(r"[1-9][0-9]{3,4}", port) and 1024 <= int(port) <= 65535):
+        raise ValueError("fnos.env 中的 Web 端口无效")
+    return port
 
 
 def apply(action: str, app_dir: str, var_dir: str, *settings: str) -> None:
@@ -122,15 +128,25 @@ def apply(action: str, app_dir: str, var_dir: str, *settings: str) -> None:
             return
     else:
         port, user, proxy, channel, mirror, pypi = settings
+        user = user.strip()
+        rename = action == 'config' and bool(user)
+        if action == 'config' and not user:
+            user = saved_value(config, 'HERMES_USERNAME') or 'admin'
+        if not user or len(user.splitlines()) != 1:
+            raise ValueError('请输入有效的单行管理员账号')
         values = {
             "HERMES_CHANNEL": channel, "HERMES_MIRROR": mirror,
             "HERMES_PYPI_INDEX": pypi.strip(), "HERMES_PORT": port,
-            "HERMES_PROXY": proxy.strip(), "HERMES_USERNAME": user.strip(),
+            "HERMES_PROXY": proxy.strip(), "HERMES_USERNAME": user,
         }
         changes[config] = "".join(f"{key}={shlex.quote(value)}\n" for key, value in values.items())
         password = os.getenv("hermes_password", "")
+        pending = private / '.pending_password'
         if password:
-            changes[private / ".pending_password"] = password + "\n"
+            changes[pending] = password + "\n"
+            changes[private / '.pending_username'] = None
+        elif rename and file_mode(pending) is None:
+            changes[private / '.pending_username'] = user
         if action == "config":
             update = os.getenv("hermes_trigger_update") in ("true", "TRUE", "1", "yes", "YES")
             changes[private / ".trigger_update"] = "" if update else None

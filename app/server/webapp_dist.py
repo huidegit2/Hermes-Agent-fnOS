@@ -238,6 +238,18 @@ def precompress_webapp_dist(dist_dir: Path, emit) -> int:
     return created
 
 
+class NodeProbeError(RuntimeError):
+    """An inconclusive probe must not trigger reinstallation."""
+
+
+def node_binary(tools: Path) -> Path:
+    facts = json.loads((tools / 'facts.json').read_text(encoding='utf-8'))
+    entry = facts['packages']['node']['entry']
+    if not isinstance(entry, str) or not entry or Path(entry).name != entry or entry == '..':
+        raise ValueError('无效的 Node 工具目录')
+    return tools / entry / 'bin/node'
+
+
 @lru_cache(maxsize=2)
 def source_hash(install: Path, tools: Path, lib_dir: Path | None = None) -> str | None:
     """Use the exact upstream build inputs, including changes outside apps/desktop.
@@ -247,8 +259,7 @@ def source_hash(install: Path, tools: Path, lib_dir: Path | None = None) -> str 
     if not (install / 'scripts/build/freshness.mjs').is_file():
         return None
     try:
-        facts = json.loads((tools / 'facts.json').read_text(encoding='utf-8'))
-        node = tools / facts['packages']['node']['entry'] / 'bin/node'
+        node = node_binary(tools)
         script = ('import {sourceHash} from "./scripts/build/freshness.mjs"; '
                   'console.log(sourceHash(process.cwd(), "webapp"))')
         env = os.environ.copy()
@@ -262,7 +273,7 @@ def source_hash(install: Path, tools: Path, lib_dir: Path | None = None) -> str 
             raise ValueError('无效的源码摘要')
         return digest
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
-        raise RuntimeError('无法使用托管 Node 核对 Webapp 版本，请检查工具链后重试。') from exc
+        raise NodeProbeError('无法使用托管 Node 核对 Webapp 版本，已保留当前环境，请检查工具链后重试。') from exc
 
 
 class _EntryAssets(HTMLParser):

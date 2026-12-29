@@ -1,6 +1,6 @@
 #!/bin/bash
 # End-to-end live offline verification:
-# Unpacks the built Full seed into a completely DIFFERENT path, runs fnOS install_callback + cmd/main start,
+# Unpacks a packaged Full FPK or a local seed into a completely DIFFERENT path, runs fnOS install_callback + cmd/main start,
 # waits for Hermes Agent Webapp to serve HTTP 200 on port 19120, verifies auth gate + no plaintext password,
 # and verifies clean cmd/main stop.
 set -euo pipefail
@@ -9,34 +9,41 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="$(awk -F= '$1 ~ /^version[[:space:]]*$/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' "$ROOT/manifest")"
 CACHE_ROOT="${HERMES_BUILD_CACHE:-$HOME/.cache/hermes-fnos-build}"
 SEED_TAR="${1:-$CACHE_ROOT/hermes-seed-${VERSION}-x86_64.tar.xz}"
-TEST_ROOT="/tmp/fnos-hermes-e2e-$$"
+TEST_ROOT="$(mktemp -d /tmp/fnos-hermes-e2e-XXXXXXXX)"
+CMD_DIR="$ROOT/cmd"
 APP_DIR="$TEST_ROOT/app"
 VAR_DIR="$TEST_ROOT/var"
 SHARE_DIR="$TEST_ROOT/share/hermes/workspace"
 PORT=19120
 
 cleanup() {
-    TRIM_APPDEST="$APP_DIR" TRIM_PKGVAR="$VAR_DIR" bash "$ROOT/cmd/main" stop >/dev/null 2>&1 || true
+    TRIM_APPDEST="$APP_DIR" TRIM_PKGVAR="$VAR_DIR" bash "$CMD_DIR/main" stop >/dev/null 2>&1 || true
     rm -rf "$TEST_ROOT"
 }
 trap cleanup EXIT
 
-mkdir -p "$APP_DIR/seed" "$APP_DIR/server" "$APP_DIR/ui" "$APP_DIR/scripts" "$APP_DIR/runtime/bin" "$APP_DIR/runtime/lib" "$APP_DIR/runtime/lowmem" "$VAR_DIR" "$SHARE_DIR"
-cp -a "$ROOT/app/server/"*.{py,html,css} "$APP_DIR/server/"
-cp -a "$ROOT/app/ui/config" "$ROOT/app/ui/images" "$APP_DIR/ui/"
-cp -a "$ROOT/app/scripts/install.sh" "$ROOT/app/scripts/watchdog.sh" "$APP_DIR/scripts/"
-cp -a "$ROOT/app/runtime/lowmem/sitecustomize.py" "$APP_DIR/runtime/lowmem/"
-EXPECTED_SUP=bash
-if [ "${HERMES_BUILD_NATIVE:-1}" = 1 ]; then
-    bash "$ROOT/scripts/build_native.sh" x86 "$APP_DIR"
-    if [ "${HERMES_FNOS_NATIVE_WATCHDOG:-1}" = 1 ]; then
-        EXPECTED_SUP=hermes-fnos
+mkdir -p "$APP_DIR" "$VAR_DIR" "$SHARE_DIR"
+if [[ "$SEED_TAR" == *.fpk ]]; then
+    # Exercise the shipped scripts, runtime and seed without a second build.
+    tar -xf "$SEED_TAR" -C "$TEST_ROOT" cmd app.tgz
+    tar -xzf "$TEST_ROOT/app.tgz" -C "$APP_DIR"
+    CMD_DIR="$TEST_ROOT/cmd"
+    test -s "$APP_DIR/seed/hermes-seed.tar.xz" || test -s "$APP_DIR/seed/hermes-seed.tar.gz"
+else
+    cp -a "$ROOT/app/." "$APP_DIR/"
+    mkdir -p "$APP_DIR/seed"
+    if [ "${HERMES_BUILD_NATIVE:-1}" = 1 ]; then
+        bash "$ROOT/scripts/build_native.sh" x86 "$APP_DIR"
+    fi
+    if [[ "$SEED_TAR" == *.xz ]]; then
+        ln -s "$(realpath "$SEED_TAR")" "$APP_DIR/seed/hermes-seed.tar.xz"
+    else
+        ln -s "$(realpath "$SEED_TAR")" "$APP_DIR/seed/hermes-seed.tar.gz"
     fi
 fi
-if [[ "$SEED_TAR" == *.xz ]]; then
-    ln -s "$SEED_TAR" "$APP_DIR/seed/hermes-seed.tar.xz"
-else
-    ln -s "$SEED_TAR" "$APP_DIR/seed/hermes-seed.tar.gz"
+EXPECTED_SUP=bash
+if [ "${HERMES_BUILD_NATIVE:-1}" = 1 ] && [ "${HERMES_FNOS_NATIVE_WATCHDOG:-1}" = 1 ]; then
+    EXPECTED_SUP=hermes-fnos
 fi
 
 echo "==> [E2E 1/4] 执行 cmd/install_callback (模拟飞牛安装向导)..."
@@ -48,13 +55,13 @@ hermes_username="fnadmin" \
 hermes_password="FnOS-Test-Password-2026" \
 hermes_proxy="" \
 hermes_channel="stable" \
-bash "$ROOT/cmd/install_callback"
+bash "$CMD_DIR/install_callback"
 
 echo "==> [E2E 2/4] 启动 cmd/main start (模拟飞牛应用中心启动)..."
 TRIM_APPDEST="$APP_DIR" \
 TRIM_PKGVAR="$VAR_DIR" \
 TRIM_DATA_SHARE_PATHS="$SHARE_DIR" \
-bash "$ROOT/cmd/main" start
+bash "$CMD_DIR/main" start
 
 echo "==> [E2E 3/4] 等待离线种子解压、路径重定位并拉起官方 Hermes Webapp (端口 $PORT)..."
 READY=0
@@ -112,10 +119,10 @@ if [ "${HERMES_BUILD_NATIVE:-1}" = 1 ] && [ "${HERMES_FNOS_NATIVE_CATALOG:-1}" =
     grep -qF 'fnOS catalog: extension loaded' "$VAR_DIR/hermes-fnos.log" || { echo '缺少原生组件启动诊断' >&2; exit 1; }
 fi
 
-TRIM_APPDEST="$APP_DIR" TRIM_PKGVAR="$VAR_DIR" bash "$ROOT/cmd/main" status
-TRIM_APPDEST="$APP_DIR" TRIM_PKGVAR="$VAR_DIR" bash "$ROOT/cmd/main" stop
+TRIM_APPDEST="$APP_DIR" TRIM_PKGVAR="$VAR_DIR" bash "$CMD_DIR/main" status
+TRIM_APPDEST="$APP_DIR" TRIM_PKGVAR="$VAR_DIR" bash "$CMD_DIR/main" stop
 sleep 1
-if TRIM_APPDEST="$APP_DIR" TRIM_PKGVAR="$VAR_DIR" bash "$ROOT/cmd/main" status >/dev/null 2>&1; then
+if TRIM_APPDEST="$APP_DIR" TRIM_PKGVAR="$VAR_DIR" bash "$CMD_DIR/main" status >/dev/null 2>&1; then
     echo "✗ 停止后进程仍在运行!" >&2
     exit 1
 fi
@@ -123,5 +130,21 @@ if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
     echo "✗ 停止后 Gateway 子进程仍在运行!" >&2
     exit 1
 fi
+
+# Use the actual managed config writer on an existing installation.
+TRIM_APPDEST="$APP_DIR" TRIM_PKGVAR="$VAR_DIR" hermes_port="$PORT" hermes_username="renamed-user" hermes_password="" bash "$CMD_DIR/config_callback"
+HERMES_APP_DIR="$APP_DIR" TRIM_PKGVAR="$VAR_DIR" TRIM_DATA_SHARE_PATHS="$SHARE_DIR" python3 "$APP_DIR/server/supervisor.py" --prepare
+[ ! -e "$VAR_DIR/.pending_username" ]
+python3 - "$VAR_DIR" "$APP_DIR/server" <<'PYTHON'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[2])
+from portal_auth import _config_credentials
+var = Path(sys.argv[1])
+assert _config_credentials(var / 'home/config.yaml')[0] == 'renamed-user'
+for link in (var / 'home/tools/uv-python').glob('cpython-*'):
+    if link.is_symlink():
+        assert link.is_dir(), f'Unresolved Python alias: {link}'
+PYTHON
 
 echo "✓ 离线全量预装包端到端 E2E 测试全部通过！"

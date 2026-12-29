@@ -26,7 +26,7 @@ is_valid_port() {
 PORT="${hermes_port:-9120}"
 PORT="${PORT#"${PORT%%[![:space:]]*}"}"
 PORT="${PORT%"${PORT##*[![:space:]]}"}"
-USERNAME="${hermes_username:-admin}"
+USERNAME="${hermes_username:-}"
 PASSWORD="${hermes_password:-}"
 PROXY="${hermes_proxy:-}"
 PROXY="${PROXY#"${PROXY%%[![:space:]]*}"}"
@@ -51,9 +51,6 @@ fi
 
 if ! is_valid_port "$PORT"; then
     fail_cfg "Web 端口无效（需为 1024–65535 之间的数字）：$PORT"
-fi
-if [ -z "$USERNAME" ]; then
-    fail_cfg "管理员账号不能为空"
 fi
 if [ -n "$PASSWORD" ] && [ "${#PASSWORD}" -lt 6 ]; then
     fail_cfg "重置后的管理员密码长度不能少于 6 位（如不修改请留空）"

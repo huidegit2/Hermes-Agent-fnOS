@@ -31,7 +31,7 @@
 
 本项目把 [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) 封装为飞牛 fnOS 原生应用。通过应用中心管理 Gateway，在浏览器中使用中文工作台。配置、会话、记忆与技能保存在 NAS 上。调用在线模型时，请求会发送到你配置的模型服务。
 
-飞牛封装 [v1.1.1-2](CHANGELOG.md) 改进了安装中断后的恢复流程、Gateway 退出时的子进程清理和 Webapp 完整性校验。若只有工作台前端损坏，应用会单独恢复 Webapp。
+本分支的飞牛封装 [v1.1.2-1](CHANGELOG.md) 改进了中断恢复、托管 Node 修复和管理员账号同步。当前可下载的正式版本请以 [Releases](https://github.com/huidegit2/Hermes-Agent-fnOS/releases) 为准。
 
 ## 核心特点
 
@@ -97,7 +97,7 @@ FnDepot 分发 x86_64 和 ARM64 的 Slim 包。需要离线预装时，请在[�
 
 ### 更新上游 Hermes Agent
 
-打开「**应用中心 → Hermes Agent → 配置**」，在「上游原地更新动作」中选择「下次启动时执行官方 hermes update 原地更新」，保存并重启。应用会先停止 Gateway，更新完成后重新核对 Webapp，再启动服务。
+打开「**应用中心 → Hermes Agent → 配置**」，在「上游原地更新动作」中选择「下次启动时执行官方 hermes update 原地更新」，保存并重启。应用会先停止 Gateway，更新完成后重新核对 Webapp，再启动服务。如果上游命令已经成功，前端修复重试会沿用更新后的源码。
 
 若 Full 启动时需要修复运行环境，请在应用数据卷预留一份完整解压环境的空间。旧环境的备份位置和自检失败处理方法见[运行环境修复](docs/TROUBLESHOOTING.md#运行环境修复)。
 

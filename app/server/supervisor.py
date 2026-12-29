@@ -292,6 +292,22 @@ def is_hermes_installed(env: dict[str, str] | None = None) -> bool:
     return is_hermes_cli_installed(env) and webapp_dist_ready()
 
 
+def runtime_repair(env: dict[str, str]) -> str | None:
+    """Return 'install' for incomplete runtimes, 'node' for isolated Node loss."""
+    if BOOTSTRAP_PENDING_FILE.is_file() or not is_hermes_cli_installed(env):
+        return 'install'
+    if (INSTALL_DIR / 'scripts/build/freshness.mjs').is_file():
+        try:
+            binary = webapp_dist.node_binary(RUNTIME_DIR)
+        except (FileNotFoundError, KeyError):
+            return 'install'  # No tool record to identify a matching Node package.
+        except (OSError, TypeError, ValueError) as exc:
+            raise webapp_dist.NodeProbeError('无法读取托管 Node 清单，请检查工具链后重试。') from exc
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            return 'node'
+    return None
+
+
 def stage_bundled_uv(emit) -> None:
     bundled_uv = APP_DIR / "runtime" / "bin" / "uv"
     if not bundled_uv.is_file():
@@ -354,6 +370,7 @@ def run_logged_cmd(
     cwd: Path | None = None,
     input_text: str | None = None,
     on_line=None,
+    pass_fds: tuple[int, ...] = (),
 ) -> int:
     # Avoid writing password-stdin values or credential-bearing argv into the bootstrap log.
     printable = "<redacted command>" if input_text is not None else " ".join(shlex.quote(c) for c in cmd)
@@ -370,6 +387,7 @@ def run_logged_cmd(
         errors="replace",
         bufsize=1,
         start_new_session=True,
+        pass_fds=pass_fds,
     )
     with _CHILD_LOCK:
         global _CHILD_PROC
@@ -388,6 +406,8 @@ def run_logged_cmd(
         proc.wait()
         return proc.returncode
     finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
         with _CHILD_LOCK:
             if _CHILD_PROC is proc:
                 _CHILD_PROC = None
@@ -396,15 +416,24 @@ def run_logged_cmd(
 def patch_webapp_config(env: dict[str, str], settings: dict[str, str], emit) -> None:
     port = settings['HERMES_PORT']
     first = not DEFAULTS_APPLIED_FILE.is_file()
+    pending = VAR_DIR / '.pending_username'
+    rename = pending.read_text(encoding='utf-8') if pending.is_file() else ''
     python = find_venv_python()
     if python is None:
+        if rename:
+            raise RuntimeError('缺少托管 Python，已保留账号修改请求，请修复运行环境。')
         HERMES_HOME.mkdir(parents=True, exist_ok=True)
         webapp_config.initialize_basic(HERMES_HOME / 'config.yaml', int(port))
         return
-    rc = run_logged_cmd([str(python), str(SERVER_DIR / 'webapp_config.py'), port, '1' if first else '0'],
-                        env, emit, cwd=INSTALL_DIR)
+    cmd = [str(python), str(SERVER_DIR / 'webapp_config.py'), port, '1' if first else '0']
+    if rename:
+        cmd.append(rename)
+    rc = run_logged_cmd(cmd, env, emit, cwd=INSTALL_DIR)
     if rc:
         raise RuntimeError(f'Webapp 配置同步失败 (exit {rc})，已停止写入，请检查 config.yaml。')
+    if rename and pending.is_file() and pending.read_text(encoding='utf-8') == rename:
+        pending.unlink(missing_ok=True)
+        emit('管理员账号已更新，沿用原密码。')
     if first:
         DEFAULTS_APPLIED_FILE.write_text('1\n', encoding='utf-8')
         emit('已应用首次 NAS 默认项，保留已有语言、插件与技能整理设置。')
@@ -447,7 +476,8 @@ def extract_full_seed(env: dict[str, str], settings: dict[str, str], state: Port
         raise RuntimeError('未找到离线种子归档文件')
 
     def extract(command):
-        rc = run_logged_cmd(command, env, state.emit)
+        with offline_seed.stage_lock(Path(command[-1])) as fd:
+            rc = run_logged_cmd(command, env, state.emit, pass_fds=(fd,))
         if rc:
             raise RuntimeError(f'解压离线种子失败 (tar exit {rc})')
 
@@ -461,6 +491,28 @@ def extract_full_seed(env: dict[str, str], settings: dict[str, str], state: Port
             raise RuntimeError('应用正在停止，已中止离线安装。')
 
     offline_seed.deploy(archive, VAR_DIR, state, extract, validate)
+    BOOTSTRAP_PENDING_FILE.unlink(missing_ok=True)
+    offline_seed.initialize_home(HERMES_HOME, INSTALL_DIR)
+
+
+def run_offline_repair(env, settings, state) -> None:
+    offline_seed.recover(VAR_DIR, state.emit)
+    repair = runtime_repair(env)
+    if repair == 'install':
+        extract_full_seed(env, settings, state)
+        return
+    if repair == 'node':
+        archive = find_full_seed_archive()
+        if not archive:
+            raise RuntimeError('未找到离线种子归档文件')
+        entry = webapp_dist.node_binary(RUNTIME_DIR).parent.parent.name
+
+        def validate():
+            webapp_dist.source_hash.cache_clear()
+            if not renderer_source_hash() or _SHUTDOWN.is_set():
+                raise RuntimeError('托管 Node 修复未完成。')
+
+        offline_seed.repair_node(archive, VAR_DIR, entry, validate, state.emit)
     offline_seed.initialize_home(HERMES_HOME, INSTALL_DIR)
 
 
@@ -484,7 +536,7 @@ def preserve_stale_install(emit) -> None:
 
 
 def run_online_bootstrap(env: dict[str, str], settings: dict[str, str], state: PortalState) -> None:
-    if not BOOTSTRAP_PENDING_FILE.is_file() and is_hermes_cli_installed(env):
+    if not runtime_repair(env):
         state.set_step(3, '核心环境已就绪，仅修复 Webapp 前端…')
         return
 
@@ -573,9 +625,11 @@ def run_upstream_update(env: dict[str, str], settings: dict[str, str], state: Po
         webapp_dist.source_hash.cache_clear()
     if rc:
         raise RuntimeError(f'hermes update 执行失败 (exit {rc})，请检查日志后重试。')
+    # Consume the one-shot request before any fallible renderer work. On
+    # restart the checkout and the renderer receipts determine what remains.
+    TRIGGER_UPDATE_FILE.unlink(missing_ok=True)
     state.set_step(3, '正在核对更新后的 Webapp 前端…')
     ensure_renderer(env, state.emit)
-    TRIGGER_UPDATE_FILE.unlink(missing_ok=True)
     state.emit('官方 hermes update 原地更新完成！')
 
 
@@ -631,7 +685,10 @@ def install_venv_hooks(emit) -> None:
 
 
 def finalize_configuration(env: dict[str, str], settings: dict[str, str], emit) -> None:
-    ensure_renderer(env, emit)
+    # Each attempt starts with renderer=False. An update can already have
+    # verified and published the renderer in this same attempt.
+    if env.get('HERMES_WEBAPP_DIST') != str(PACKAGED_WEBAPP_DIR):
+        ensure_renderer(env, emit)
     ensure_workspace_link(emit)
     install_venv_hooks(emit)
     patch_webapp_config(env, settings, emit)
@@ -901,6 +958,21 @@ def make_portal_handler(state: PortalState):
     return Handler
 
 
+def run_portal_attempt(state: PortalState) -> None:
+    settings = current_settings()
+    env = build_subprocess_env(settings, renderer=False)
+    if state.mode == 'seed':
+        run_offline_repair(env, settings, state)
+    elif state.mode == 'bootstrap':
+        run_online_bootstrap(env, settings, state)
+    elif state.mode == 'update' and not state.skip_update and TRIGGER_UPDATE_FILE.is_file():
+        run_upstream_update(env, settings, state)
+    state.set_step(3, '正在写入 Webapp 端口、登录鉴权与共享工作区配置...')
+    finalize_configuration(env, settings, state.emit)
+    write_gateway_runtime_env(env, settings)
+    state.set_handing_off()
+
+
 def run_portal_task(mode: str, port: int) -> bool:
     """Serve live portal while running seed extraction / online bootstrap / update."""
     state = PortalState(mode)
@@ -915,25 +987,8 @@ def run_portal_task(mode: str, port: int) -> bool:
 
     def worker() -> None:
         while not _SHUTDOWN.is_set():
-            settings = current_settings()
             try:
-                if mode == 'seed':
-                    offline_seed.recover(VAR_DIR, state.emit)
-                env = build_subprocess_env(settings, renderer=False)
-                if mode == "seed":
-                    if not is_hermes_cli_installed(env):
-                        extract_full_seed(env, settings, state)
-                    else:
-                        offline_seed.initialize_home(HERMES_HOME, INSTALL_DIR)
-                elif mode == "bootstrap":
-                    run_online_bootstrap(env, settings, state)
-                elif mode == "update":
-                    if not state.skip_update and TRIGGER_UPDATE_FILE.is_file():
-                        run_upstream_update(env, settings, state)
-                state.set_step(3, "正在写入 Webapp 端口、登录鉴权与共享工作区配置...")
-                finalize_configuration(env, settings, state.emit)
-                write_gateway_runtime_env(env, settings)
-                state.set_handing_off()
+                run_portal_attempt(state)
                 return
             except Exception as exc:
                 state.retry_event.clear()
@@ -1016,13 +1071,15 @@ def main() -> int:
     settings = current_settings()
     env = build_subprocess_env(settings, renderer=False)
     mode = None
-    if BOOTSTRAP_PENDING_FILE.is_file():
-        mode = 'bootstrap'
-    elif not is_hermes_cli_installed(env):
-        mode = 'seed' if find_full_seed_archive() else 'bootstrap'
-    elif TRIGGER_UPDATE_FILE.is_file():
-        mode = 'update'
-    elif not webapp_dist_ready():
+    try:
+        if runtime_repair(env):
+            mode = 'seed' if find_full_seed_archive() else 'bootstrap'
+        elif TRIGGER_UPDATE_FILE.is_file():
+            mode = 'update'
+        elif not webapp_dist_ready():
+            mode = 'bootstrap'
+    except webapp_dist.NodeProbeError as exc:
+        log_line(str(exc))
         mode = 'bootstrap'
     if mode:
         if not run_portal_task(mode, int(settings['HERMES_PORT'])):

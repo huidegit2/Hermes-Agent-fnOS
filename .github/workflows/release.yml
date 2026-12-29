@@ -141,7 +141,7 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
           HERMES_BUILD_CACHE: ${{ runner.temp }}/hermes-build-cache
         run: |
-          bash ./scripts/e2e_offline_test.sh "$HERMES_BUILD_CACHE/hermes-seed-${VERSION}-x86_64.tar.xz"
+          bash ./scripts/e2e_offline_test.sh dist/com.hermes.agent-full-x86_64.fpk
 
       - name: Cleanup signing key
         if: always()
@@ -286,6 +286,9 @@ jobs:
           fi
 
           UPSTREAM_VERSION="${VERSION%%-*}"
+          package_size() {
+            stat -c %s "release-assets/com.hermes.agent-$1.fpk" | awk '{printf "%.1f MiB", $1/1048576}'
+          }
           cat > RELEASE_NOTES.md <<EOF
           ## Hermes Agent for 飞牛 fnOS v${VERSION}（纯原生应用版）
 
@@ -298,9 +301,9 @@ jobs:
 
           | 文件 | 形态 | 架构 | 适用场景 |
           |---|---|---|---|
-          | \`com.hermes.agent-slim-x86_64.fpk\` | 轻量引导版 (~35 MB) | x86_64 | 推荐常规联网 NAS，内置 \`uv\` 与跨平台预编译静态 Webapp，源码匹配时免现场编译 |
-          | \`com.hermes.agent-slim-arm64.fpk\` | 轻量引导版 (~34 MB) | ARM64 (RK3566/RK3588 等) | 专为 ARM64 飞牛优化，低内存调优，源码匹配时免现场编译 |
-          | \`com.hermes.agent-full-x86_64.fpk\` | 全量离线预装版 (~790 MB) | x86_64 | 内网/离线环境免下载依赖，解压即用，联网后同样支持 \`hermes update\` |
+          | \`com.hermes.agent-slim-x86_64.fpk\` | 轻量引导版 ($(package_size slim-x86_64)) | x86_64 | 推荐常规联网 NAS，内置 \`uv\` 与跨平台预编译静态 Webapp，源码匹配时免现场编译 |
+          | \`com.hermes.agent-slim-arm64.fpk\` | 轻量引导版 ($(package_size slim-arm64)) | ARM64 (RK3566/RK3588 等) | 专为 ARM64 飞牛优化，低内存调优，源码匹配时免现场编译 |
+          | \`com.hermes.agent-full-x86_64.fpk\` | 全量离线预装版 ($(package_size full-x86_64)) | x86_64 | 内网/离线环境免下载依赖，解压即用，联网后同样支持 \`hermes update\` |
 
           ### 校验值 (SHA-256)
 

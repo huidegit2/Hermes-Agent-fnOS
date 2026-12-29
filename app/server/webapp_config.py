@@ -6,7 +6,7 @@ import re
 import sys
 
 
-def configure(port: int, first_boot: bool) -> None:
+def configure(port: int, first_boot: bool, rename: str = '') -> None:
     sys.path.insert(0, str(Path.cwd()))
     from hermes_cli import config
 
@@ -31,8 +31,19 @@ def configure(port: int, first_boot: bool) -> None:
     if first_boot:
         put('plugins', 'disabled', ['google', 'hermes-mobile-app-connector', 'qqbot', 'weixin'])
         put('curator', 'enabled', False)
+    if rename:
+        auth = raw.get('dashboard', {}).get('basic_auth')
+        if not isinstance(auth, dict) or not auth.get('password_hash'):
+            raise ValueError('未找到现有工作台密码，请在配置向导中同时设置账号和密码。')
+        cfg.setdefault('dashboard', {})['basic_auth'] = {**auth, 'username': rename}
+        preserve.add(('dashboard', 'basic_auth', 'username'))
     config.save_config(cfg, preserve_keys=preserve)
-    actual = read().get('webapp', {})
+    saved = read()
+    if rename:
+        account = saved.get('dashboard', {}).get('basic_auth', {})
+        if account.get('username') != rename or account.get('password_hash') != auth['password_hash']:
+            raise RuntimeError('管理员账号修改未通过回读校验')
+    actual = saved.get('webapp', {})
     if actual.get('port') != port or actual.get('enabled') is not True or actual.get('host') != '0.0.0.0':
         raise RuntimeError('Webapp 配置未成功写入')
 
@@ -56,4 +67,4 @@ def initialize_basic(path: Path, port: int) -> None:
 
 
 if __name__ == '__main__':
-    configure(int(sys.argv[1]), sys.argv[2] == '1')
+    configure(int(sys.argv[1]), sys.argv[2] == '1', sys.argv[3] if len(sys.argv) > 3 else '')

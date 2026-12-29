@@ -110,7 +110,7 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 
 # 2. 构建 Full，并在另一目录解压种子、验证登录页和停止流程
 ./build.sh full x86
-./scripts/e2e_offline_test.sh
+./scripts/e2e_offline_test.sh dist/com.hermes.agent-full-x86_64.fpk
 
 # 3. 复用同一版本的预编译 Webapp 构建两个 Slim 包
 ./build.sh slim x86
@@ -123,6 +123,8 @@ bash scripts/test_slim_fpk.sh dist/com.hermes.agent-slim-x86_64.fpk
 要验证 ARM64 包，将它和同一提交的源码放到 ARM64 Linux 主机上，在仓库根目录运行 `bash scripts/test_slim_fpk.sh dist/com.hermes.agent-slim-arm64.fpk`。交叉编译成功后仍需在目标架构加载扩展并运行守护进程。
 
 Full 打包会先流式读取种子归档，并核对封装版本、目标架构、重定位信息、启动器权限及运行时文件。显式传入 `HERMES_SEED_TAR` 时文件必须存在且元数据匹配。x86_64 构建机只自动生成 x86_64 Full 种子，ARM64 可使用对应且已验证的归档。运行 `python3 -m unittest discover -s tests -p 'test_release.py' -v` 可验证这些拒绝条件以及本地 Git 标签恢复流程。
+
+运行 `python3 -m unittest discover -s tests -p test_recovery.py -v` 可在临时目录验证安装中断、Node 修复、账号变更与更新重试。Full 端到端脚本传入 `.fpk` 时会解开最终安装包，使用随包的 `cmd`、原生组件和离线种子启动，停机后还会验证账号改名及 uv 链接。直接传入种子路径或省略参数可测试当前工作区源码。脚本需要 Linux，运行时并未强制隔离外网。
 
 默认缓存位于 `$HOME/.cache/hermes-fnos-build`，可在构建前导出 `HERMES_BUILD_CACHE` 指向其他目录。`build.sh` 会复用已有的 `hermes-seed-<版本>-x86_64.tar.xz`。如果只有种子而缺少 `webapp-dist-<版本>.tar.gz`，请换用空缓存重新构建 Full，或通过 `HERMES_WEBAPP_TAR` 指定同版本的静态前端归档。缺少该归档时，本地 Slim 构建仍可完成，但包内前端检查会失败。
 

@@ -28,14 +28,9 @@
         "type": "text",
         "field": "hermes_username",
         "label": "管理员账号",
-        "initValue": "admin",
-        "placeholder": "默认 admin",
-        "rules": [
-          {
-            "required": true,
-            "message": "请输入管理员账号"
-          }
-        ]
+        "initValue": "",
+        "placeholder": "留空保留当前账号",
+        "helpText": "可只修改账号并沿用原密码。保存后重启生效。"
       },
       {
         "type": "password",
