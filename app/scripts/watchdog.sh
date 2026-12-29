@@ -1,5 +1,5 @@
 #!/bin/bash
-### Hermes Agent lightweight fnOS gateway watchdog (~2 MB RSS vs ~21 MB Python supervisor).
+### Hermes Agent lightweight fnOS gateway watchdog.
 ### Replaces supervisor.py in-place via os.execv() so TRIM_PKGVAR/hermes-supervisor.pid stays unchanged.
 
 set -u

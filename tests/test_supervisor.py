@@ -447,9 +447,21 @@ class TestHermesFnOSPackaging(unittest.TestCase):
                     status_json = json.loads(r.read().decode("utf-8"))
                     self.assertEqual(status_json["mode"], "bootstrap")
                     self.assertEqual(len(status_json["steps"]), 5)
+                    self.assertEqual(status_json["log_cursor"], 2)
+                    self.assertFalse(status_json["logs_reset"])
                     self.assertNotIn("proxy", status_json)
                     self.assertNotIn("pypi_index", status_json)
                     self.assertTrue(any("测试日志行" in line and "\x1b" not in line for line in status_json["logs"]))
+                with opener.open(f"http://127.0.0.1:{port}/api/status?after_log=2", timeout=5) as r:
+                    delta = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(delta["logs"], [])
+                    self.assertEqual(delta["log_cursor"], 2)
+                state.emit("增量测试行")
+                with opener.open(f"http://127.0.0.1:{port}/api/status?after_log=2", timeout=5) as r:
+                    delta = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(len(delta["logs"]), 1)
+                    self.assertIn("增量测试行", delta["logs"][0])
+                    self.assertEqual(delta["log_cursor"], 3)
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/retry",
                     data=json.dumps({"proxy": "http://127.0.0.1:7890", "channel": "main", "mirror": "huawei", "pypi_index": ""}).encode("utf-8"),

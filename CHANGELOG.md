@@ -1,5 +1,11 @@
 # 更新日志 (CHANGELOG)
 
+## [1.1.2-2] - 未发布
+
+- 默认启动链收敛为 Python supervisor → Bash watchdog，Rust watchdog 改为通过 `HERMES_FNOS_NATIVE_WATCHDOG=1` 显式启用，减少核心启动路径对原生动态组件的依赖。
+- 保留 Rust models.dev 目录索引，继续降低大目录快照的冷加载内存；引导页状态接口改用日志游标增量返回，避免每次轮询重复传输完整日志。
+- 增加启动模式和日志增量回归测试，统一开发文档与 E2E 默认模式说明。
+
 ## [1.1.2-1] - 未发布
 
 本次飞牛封装修订沿用上游 [Hermes Agent v1.1.2](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.2)。

@@ -48,7 +48,7 @@ Hermes-Agent-fnOS/
 
 构建机需要 Rust stable（至少 1.89，含 Cargo）、Linux 链接器。安装端仍需要系统 Python 3 和 Bash，不需要 Rust。`HERMES_BUILD_NATIVE=0` 可以构建不包含原生组件的兼容包；测试兼容包时也设置该变量。默认构建不会在编译失败时悄悄跳过 Rust。
 
-- **启动**：`cmd/main` 检查 `runtime/bin/hermes-fnos --check`，缺失或无法执行时走原有 Python → Bash 路径。原生守护进程持有 supervisor PID，等待更新锁，调用一次性 `supervisor.py --prepare` 做安装、自检、修复和配置同步，再启动独立进程组。配置失败或退出码 78 不重启，其他退出退避 2–60 秒。Bash 回退使用同一准备入口。Full 运行时切换自检失败时回滚，上游原地更新仍由上游管理。`HERMES_FNOS_NATIVE_WATCHDOG=0` 禁用。
+- **启动**：默认使用 Python `supervisor.py` 完成安装、自检、修复和配置同步，再交给轻量 Bash watchdog 常驻守护。它等待更新锁、维护 Gateway 独立进程组，并在异常退出时按 2–60 秒退避重启。`runtime/bin/hermes-fnos` 是可选的 Rust watchdog，设置 `HERMES_FNOS_NATIVE_WATCHDOG=1` 后启用。原生 watchdog 仍调用同一个 `supervisor.py --prepare`，因此两条控制平面共享恢复和配置逻辑。配置失败或退出码 78 不重启，Full 运行时切换自检失败时回滚，上游原地更新仍由上游管理。
 - **目录**：`portal_native.py` 通过虚拟环境钩子加载 `runtime/lib/_fnos_catalog.abi3.so`（CPython 3.10+）。只在 Gateway 导入 `agent.models_dev` 时装配，保留上游网络、ETag、别名、配置覆盖及异常处理。磁盘快照只保存原始文本、索引和提供商字段，按需解析单条记录；网络刷新仍会短暂生成完整字典，写入验证通过才压缩。`HERMES_FNOS_NATIVE_CATALOG=0` 禁用。
 - **静态文件**：`HERMES_FNOS_NATIVE_WEB=1` 开启实验路径（默认关闭，需要 Web 性能中间件）。仅为已匹配的预压缩资源提供 Rust 文件定位、校验和读取，沿用 ASGI 的响应头、缓存和流控。没有额外 TCP 端口或反向代理，不接管登录、API、WebSocket 或 SSE。以上变量在启动 `cmd/main` 前设置，修改后需重启。
 

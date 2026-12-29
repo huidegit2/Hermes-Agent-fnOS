@@ -732,7 +732,8 @@ class PortalState:
         self.phase = "正在初始化运行环境..."
         self.error = ""
         self.started_at = time.time()
-        self.logs: collections.deque[str] = collections.deque(maxlen=400)
+        self.logs: collections.deque[tuple[int, str]] = collections.deque(maxlen=400)
+        self.log_cursor = 0
         self.ready_to_handoff = threading.Event()
         self.retry_event = threading.Event()
         self.skip_update = False
@@ -743,7 +744,8 @@ class PortalState:
         clean = portal_auth.redact_url_credentials(clean)
         log_line(clean)
         with self.lock:
-            self.logs.append(f"[{time.strftime('%H:%M:%S')}] {clean}")
+            self.log_cursor += 1
+            self.logs.append((self.log_cursor, f"[{time.strftime('%H:%M:%S')}] {clean}"))
 
     def set_step(self, index: int, phase: str) -> None:
         with self.lock:
@@ -774,9 +776,12 @@ class PortalState:
         self.emit("✓ 初始化完成，正在移交端口给 Hermes Agent...")
         self.ready_to_handoff.set()
 
-    def snapshot(self) -> dict:
+    def snapshot(self, after_log: int = 0) -> dict:
         settings = current_settings()
         with self.lock:
+            first_log = self.logs[0][0] if self.logs else self.log_cursor + 1
+            logs_reset = after_log < first_log - 1
+            logs = [line for cursor, line in self.logs if logs_reset or cursor > after_log]
             return {
                 "mode": self.mode,
                 "status": self.status,
@@ -785,7 +790,9 @@ class PortalState:
                 "phase": self.phase,
                 "error": self.error,
                 "elapsed_sec": int(time.time() - self.started_at),
-                "logs": list(self.logs),
+                "logs": logs,
+                "log_cursor": self.log_cursor,
+                "logs_reset": logs_reset,
                 "proxy_configured": bool(settings["HERMES_PROXY"]),
                 "mirror": settings.get("HERMES_MIRROR", "direct"),
                 "has_custom_pypi_index": settings.get("HERMES_MIRROR") == "custom" and bool(settings.get("HERMES_PYPI_INDEX", "")),
@@ -862,7 +869,12 @@ def make_portal_handler(state: PortalState):
                 if not self._has_portal_session():
                     self._send_json(401, {"error": "authentication required"})
                     return
-                self._send_json(200, state.snapshot())
+                query = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                try:
+                    after_log = max(0, int(query.get("after_log", ["0"])[0]))
+                except (TypeError, ValueError, OverflowError):
+                    after_log = 0
+                self._send_json(200, state.snapshot(after_log=after_log))
                 return
             if parsed.path != "/":
                 self.send_error(404)

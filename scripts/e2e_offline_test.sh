@@ -42,7 +42,7 @@ else
     fi
 fi
 EXPECTED_SUP=bash
-if [ "${HERMES_BUILD_NATIVE:-1}" = 1 ] && [ "${HERMES_FNOS_NATIVE_WATCHDOG:-1}" = 1 ]; then
+if [ "${HERMES_BUILD_NATIVE:-1}" = 1 ] && [ "${HERMES_FNOS_NATIVE_WATCHDOG:-0}" = 1 ]; then
     EXPECTED_SUP=hermes-fnos
 fi
 

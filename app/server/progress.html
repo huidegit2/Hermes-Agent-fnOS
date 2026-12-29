@@ -68,6 +68,8 @@ const controls = byId('controls');
 let configured = false;
 let previousSteps = '';
 let savedIndex = false;
+let logCursor = 0;
+let renderedLogLines = [];
 
 function showMirror() {
   const custom = byId('mirror').value === 'custom';
@@ -108,7 +110,10 @@ function render(data) {
   byId('badge').textContent = failed ? '需要处理' : ready ? '已就绪' : '进行中';
   byId('badge').className = 'badge' + (failed ? ' err' : ready ? ' ok' : '');
   renderSteps(data);
-  const text = data.logs.join('\n') || '等待日志输出…';
+  if (data.logs_reset) renderedLogLines = data.logs.slice();
+  else renderedLogLines.push(...data.logs);
+  if (renderedLogLines.length > 400) renderedLogLines.splice(0, renderedLogLines.length - 400);
+  const text = renderedLogLines.join('\n') || '等待日志输出…';
   if (logs.textContent !== text) {
     const follow = logs.scrollHeight - logs.scrollTop - logs.clientHeight < 48;
     logs.textContent = text;
@@ -133,12 +138,13 @@ function render(data) {
 
 async function poll() {
   try {
-    const res = await fetch('/api/status', {cache: 'no-store'});
+    const res = await fetch('/api/status?after_log=' + logCursor, {cache: 'no-store'});
     if (res.status === 401 || res.redirected || res.status === 404) return location.reload();
     if (!res.ok) throw new Error();
     if (res.headers.get('Content-Type')?.includes('text/html')) return location.reload();
     const data = await res.json();
     render(data);
+    logCursor = Number.isSafeInteger(data.log_cursor) ? data.log_cursor : logCursor;
     if (data.status === 'handing_off') return waitForGateway();
   } catch {
     byId('badge').textContent = '正在重新连接';

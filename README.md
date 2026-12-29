@@ -41,7 +41,7 @@
 | 官方 Hermes | 基于 NousResearch 上游，通过 `hermes gateway run --replace` 提供工作台与 Gateway |
 | 数据留在 NAS | 配置、会话、记忆、Skills 与共享工作区持久化 |
 | 两种安装形态 | Slim 在线引导版与 x86_64 Full 离线预装版 |
-| ARM64 低内存调优 | 原生守护进程、进程组清理、内存回收与预编译 Web 前端 |
+| ARM64 低内存调优 | 轻量 Bash 守护、进程组清理、内存回收与预编译 Web 前端 |
 | 中文工作台 | 默认简体中文，刷新页面后保留语言选择 |
 
 ## 选择安装包
@@ -104,7 +104,7 @@ FnDepot 分发 x86_64 和 ARM64 的 Slim 包。需要离线预装时，请在[�
 ## 内存与网络优化
 
 - 首次运行会按需禁用占用资源较多的默认插件和后台技能整理，之后可在 Hermes 工作台中重新启用。
-- 默认由 Rust 守护进程托管 Gateway，原生组件不可用时回退到 Bash，异常退出使用退避重启，停止时回收 Gateway 子进程组。
+- 默认由轻量 Bash 守护进程托管 Gateway。Rust watchdog 可通过 `HERMES_FNOS_NATIVE_WATCHDOG=1` 显式启用。两种模式都使用 Python supervisor 做安装、自检和修复，并为 Gateway 使用独立进程组及退避重启。
 - 对 glibc arena、安装并发和 Node.js 构建堆做限制，并在 Gateway 空闲时尝试回收可释放的堆内存。
 - 启动时核对上游 Webapp 构建摘要。若更新后没有匹配的预编译前端，会尝试在 NAS 上重新构建，请预留内存和磁盘空间。
 
@@ -118,7 +118,7 @@ FnDepot 分发 x86_64 和 ARM64 的 Slim 包。需要离线预装时，请在[�
 
 | GitHub Actions | 工作内容 |
 |---|---|
-| [CI Checks](.github/workflows/ci.yml) | 检查脚本和 FnDepot 索引，执行 Rust 与 Python 测试 |
+| [CI Checks](.github/workflows/ci.yml) | 检查脚本和 FnDepot 索引，执行原生组件与 Python 测试 |
 | [Build and Release FPK](.github/workflows/release.yml) | 验证 Full 离线启动，在两种 CPU 架构上分别测试 Slim，发布安装包和校验清单，更新 FnDepot |
 | [Sync Upstream Hermes Agent](.github/workflows/sync-upstream.yml) | 每 6 小时检查上游稳定版，先核对当前发布和索引，再同步新版本 |
 

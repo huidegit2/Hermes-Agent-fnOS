@@ -73,7 +73,9 @@ start_app() {
 
     local native="$APP_DIR/runtime/bin/hermes-fnos"
     local -a launcher=("$PY_BIN" "$APP_DIR/server/supervisor.py")
-    if [ "${HERMES_FNOS_NATIVE_WATCHDOG:-1}" = 1 ] && [ -x "$native" ]; then
+    # Keep the Python -> Bash control plane as the stable default. Rust remains
+    # available as an explicit watchdog option.
+    if [ "${HERMES_FNOS_NATIVE_WATCHDOG:-0}" = 1 ] && [ -x "$native" ]; then
         if "$native" --check >> "$LOG_FILE" 2>&1; then
             launcher=("$native")
         else
