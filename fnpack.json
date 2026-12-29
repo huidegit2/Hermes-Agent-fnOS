@@ -27,7 +27,7 @@
       "icon_url": "./ICON_256.PNG",
       "readme_url": "./README.md",
       "bug_report_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/issues",
-      "details_updated_at": "2026-12-28T12:28:45+08:00",
+      "details_updated_at": "2026-12-29T10:02:57+08:00",
       "maintainer": "Nous Research",
       "maintainer_url": "https://github.com/NousResearch/hermes-agent",
       "distributor": "huidegit2",
@@ -313,6 +313,27 @@
               "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.1.2/com.hermes.agent-slim-arm64.fpk",
               "sha256": "b421cb2aa0cfdf3d5b9f743805a5b0ea2e37b19242075522074c5c754331d188",
               "size": 50054662
+            }
+          }
+        },
+        "1.1.2-1": {
+          "changelog": "未完成的 Slim 安装改用 Full 时优先恢复离线环境。解压前记录暂存目录，中断后先回滚未完成的切换，再回收本次解压文件；托管 Node 缺失时进入修复页。Full 可从种子单独恢复相同版本的 Node，Slim 重新运行在线引导。自检超时会保留原环境；配置向导可单独修改管理员账号并保留密码。更新命令成功后即清除一次性标记，前端重试不再重复上游更新；修正新装及旧版 Full 的 uv Python 链接。发布流程直接验证最终 Full FPK，按实际文件大小生成说明。",
+          "updated_at": "2026-12-29T10:02:57+08:00",
+          "i18n": {
+            "en-US": {
+              "changelog": "Hermes Agent v1.1.2 packaged for x86_64 and ARM64 fnOS (build 1.1.2-1)."
+            }
+          },
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.1.2-1/com.hermes.agent-slim-x86_64.fpk",
+              "sha256": "e98a2ff31f7ead1c007b8727d84fc49fc124353de83fd0c610d56430b413b7e1",
+              "size": 50473001
+            },
+            "arm": {
+              "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.1.2-1/com.hermes.agent-slim-arm64.fpk",
+              "sha256": "e59ce145d790e17baf62e3f6418a4f3eba043c8d1f65dd283371fe8f9e3af57d",
+              "size": 50056592
             }
           }
         }
