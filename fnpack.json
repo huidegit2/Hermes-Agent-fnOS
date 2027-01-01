@@ -27,7 +27,7 @@
       "icon_url": "./ICON_256.PNG",
       "readme_url": "./README.md",
       "bug_report_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/issues",
-      "details_updated_at": "2026-12-29T11:10:26+08:00",
+      "details_updated_at": "2027-01-02T07:27:20+08:00",
       "maintainer": "Nous Research",
       "maintainer_url": "https://github.com/NousResearch/hermes-agent",
       "distributor": "huidegit2",
@@ -355,6 +355,27 @@
               "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.1.2-2/com.hermes.agent-slim-arm64.fpk",
               "sha256": "476a2015afb4d1e69c7145a61c756e53236e1df9e7560344d7b5b258ad69cbb0",
               "size": 50019912
+            }
+          }
+        },
+        "1.1.3": {
+          "changelog": "自动同步上游 NousResearch/hermes-agent v1.1.3；同步上游官方 install.sh、图标资源与 pm/lock.json 中的 uv 版本校验值；自动预编译跨平台静态 Webapp 前端与 x86_64 离线种子并发布双架构 .fpk。",
+          "updated_at": "2027-01-02T07:27:20+08:00",
+          "i18n": {
+            "en-US": {
+              "changelog": "Hermes Agent v1.1.3 packaged for x86_64 and ARM64 fnOS (build 1.1.3)."
+            }
+          },
+          "packages": {
+            "x86": {
+              "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.1.3/com.hermes.agent-slim-x86_64.fpk",
+              "sha256": "b4017cf25e96b847d58399d0f73f043a0a486d081efd4e9528e67a536cafe46f",
+              "size": 54847093
+            },
+            "arm": {
+              "download_url": "https://github.com/huidegit2/Hermes-Agent-fnOS/releases/download/v1.1.3/com.hermes.agent-slim-arm64.fpk",
+              "sha256": "9903a9f09d7aa702c71b09e423b3872ac41833a429fcd8e910fdf70b47211af5",
+              "size": 54431093
             }
           }
         }
